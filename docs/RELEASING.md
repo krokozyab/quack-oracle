@@ -54,6 +54,21 @@ And with one, against every endpoint the release is claimed to support:
 scripts/run_live_stages.sh
 ```
 
+## GitHub Release
+
+Once the tag's distribution matrix is green, publish a GitHub Release for the
+tag. Nothing builds from it, but the repository page shows the latest Release,
+not the latest tag, so a release without one keeps advertising the previous
+version. The text is the release notes, with links to other notes made absolute
+(a relative `RELEASE_NOTES_x.md` resolves against `releases/` there and leads
+nowhere). Attach no binaries: users install from Community Extensions, and a
+locally built artifact loads nowhere (see above).
+
+```sh
+gh release create v<version> --verify-tag --latest \
+  --title "oracle_scanner <version>" --notes-file docs/RELEASE_NOTES_<version>.md
+```
+
 ## Community Extensions submission
 
 The submission is a pull request against
