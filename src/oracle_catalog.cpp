@@ -1049,6 +1049,22 @@ struct OracleAttachedState {
     // provides the type metadata required by the current ATTACH surface. The
     // native zero-row SELECT path is independently live-verified, but it does
     // not yet provide the exact Oracle type mapping this catalog path needs.
+    // True when the whole-schema column load is complete and has no columns for
+    // the name: such a listed object cannot become a table entry, and DuckDB
+    // treats a listed name it cannot create as a fatal error.
+    bool ListedWithoutColumns(const std::string &object_name) const {
+        std::lock_guard<std::mutex> lock(metadata_lock);
+        RefreshMetadataLocked();
+        if (!metadata_loaded) {
+            LoadSchemaColumnsLocked();
+        }
+        if (!metadata_complete) {
+            return false;
+        }
+        const auto entry = column_cache.find(object_name);
+        return entry == column_cache.end() || entry->second.empty();
+    }
+
     std::vector<OracleColumn> TryDescribe(const std::string &object_name) const {
         std::lock_guard<std::mutex> lock(metadata_lock);
         RefreshMetadataLocked();
@@ -1416,7 +1432,9 @@ public:
     vector<Identifier> GetDefaultEntries() override {
         vector<Identifier> result;
         for (auto &name : state->ListObjects()) {
-            result.emplace_back(name);
+            if (!state->ListedWithoutColumns(name)) {
+                result.emplace_back(name);
+            }
         }
         return result;
     }
