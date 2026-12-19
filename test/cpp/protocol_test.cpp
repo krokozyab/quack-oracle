@@ -9479,8 +9479,10 @@ public:
         if (fail_free) {
             throw ProtocolError(ProtocolErrorKind::INVALID_STATE, "scripted free failure");
         }
+        largest_free = (std::max)(largest_free, locators.size());
         freed.insert(freed.end(), locators.begin(), locators.end());
     }
+    size_t largest_free = 0;
 
     struct WriteCall {
         uint8_t owner;
@@ -9597,6 +9599,20 @@ static void TestTemporaryLobScope() {
         std::vector<OracleBind> again {LobContentBind(113, std::vector<uint8_t>(big, 1))};
         third.Convert(again);
         third.ReleaseQuietly();
+    }
+    {
+        // More locators than one release request carries go out in several.
+        for (const size_t count : {size_t(4095), size_t(4096), size_t(4097), size_t(5120)}) {
+            std::vector<std::vector<OracleBind>> rows {{LobContentBind(113, std::vector<uint8_t>(big, 1))}};
+            for (size_t row = 1; row < count; row++) {
+                rows.push_back({LobContentBind(113, std::vector<uint8_t>(1, 2))});
+            }
+            ScriptedLobWriter writer;
+            TemporaryLobScope scope(writer);
+            scope.ConvertRows(rows);
+            scope.Release();
+            CHECK(writer.freed.size() == count && writer.largest_free <= TTC_MAX_FREE_TEMP_LOBS);
+        }
     }
     {
         // Text that is not UTF-8 is refused rather than written.

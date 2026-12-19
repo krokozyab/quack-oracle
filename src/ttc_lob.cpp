@@ -14,7 +14,7 @@ namespace {
 
 constexpr size_t MAX_LOCATOR_BYTES = 4096;
 constexpr size_t MAX_LOB_CHUNK_BYTES = 16U << 20U;
-constexpr size_t MAX_FREE_LOCATORS = 4096;
+constexpr size_t MAX_FREE_LOCATORS = TTC_MAX_FREE_TEMP_LOBS;
 constexpr uint8_t TTC_MESSAGE_LOB_END_OF_REQUEST = 29;
 
 
