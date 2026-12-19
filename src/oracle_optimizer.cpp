@@ -1152,18 +1152,26 @@ void RewriteOracleMerges(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
                 plain->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
                 RefuseOracleMerge();
             }
-            bool key_column = false;
+            // A key assignment is a no-op, and can be left out, only when every
+            // ON branch matched on that key: a row matched through another
+            // branch would have the key changed. Oracle refuses to update an ON
+            // column (ORA-38104), so such a MERGE is refused rather than sent.
+            idx_t branches_with_key = 0;
             for (const auto &branch : branches) {
                 for (const auto &key : branch) {
                     if (key.column == column) {
                         if (!Expression::Equals(*value, *key.value)) {
                             RefuseOracleMerge();
                         }
-                        key_column = true;
+                        branches_with_key++;
+                        break;
                     }
                 }
             }
-            if (key_column) {
+            if (branches_with_key != 0 && branches_with_key != branches.size()) {
+                RefuseOracleMerge();
+            }
+            if (branches_with_key != 0) {
                 continue;
             }
             assignments += std::string(assignments.empty() ? "" : ", ") + "t." + Quoted(bind->columns[column]) + "=" +
