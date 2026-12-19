@@ -1893,8 +1893,6 @@ unique_ptr<GlobalTableFunctionState> OracleCallAutoInit(ClientContext &context, 
         if (!result.implicit_cursors.empty()) {
             throw BinderException("oracle_call_auto does not combine explicit and implicit cursor results");
         }
-        // A call that succeeded is kept, as oracle_execute and oracle_plsql keep theirs.
-        session->Commit();
         std::vector<OracleCallNamedRow> rows;
         std::vector<std::unique_ptr<oracle_scanner::OracleCursor>> owned;
         std::vector<idx_t> cursor_rows;
@@ -1951,6 +1949,8 @@ unique_ptr<GlobalTableFunctionState> OracleCallAutoInit(ClientContext &context, 
         if (scalar_index != result.outputs.size() || cursor_index != result.explicit_cursors.size()) {
             throw BinderException("oracle_call_auto received unexpected Oracle output values");
         }
+        // Kept, as oracle_execute keeps its work, once the reply has the shape the call declared.
+        session->Commit();
         if (!owned.empty()) {
             const auto handles = CallRegistryFor(context).Register(std::move(owned));
             for (idx_t index = 0; index < handles.size(); index++) {
@@ -2541,8 +2541,6 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedInit(ClientContext &context,
         if (!result.implicit_cursors.empty()) {
             throw BinderException("oracle_call_named does not combine explicit and implicit cursor results");
         }
-        // A call that succeeded is kept, as oracle_execute and oracle_plsql keep theirs.
-        session->Commit();
         std::vector<OracleCallNamedRow> rows;
         std::vector<std::unique_ptr<oracle_scanner::OracleCursor>> owned;
         std::vector<idx_t> cursor_rows;
@@ -2574,6 +2572,8 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedInit(ClientContext &context,
         if (scalar_index != result.outputs.size() || cursor_index != result.explicit_cursors.size()) {
             throw BinderException("oracle_call_named received unexpected Oracle output values");
         }
+        // Kept, as oracle_execute keeps its work, once the reply has the shape the call declared.
+        session->Commit();
         if (!owned.empty()) {
             const auto handles = CallRegistryFor(context).Register(std::move(owned));
             for (idx_t index = 0; index < handles.size(); index++) {
@@ -2662,8 +2662,6 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedFunctionInit(ClientContext &
         if (!result.implicit_cursors.empty()) {
             throw BinderException("oracle_call_named_function does not combine explicit and implicit cursor results");
         }
-        // A call that succeeded is kept, as oracle_execute and oracle_plsql keep theirs.
-        session->Commit();
         const auto returns_cursor = bind.return_bind.oracle_type == oracle_scanner::ORACLE_WIRE_TYPE_CURSOR;
         if (!returns_cursor &&
             (result.outputs.empty() || result.outputs[0].oracle_type != bind.return_bind.oracle_type)) {
@@ -2715,6 +2713,8 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedFunctionInit(ClientContext &
         if (scalar_index != result.outputs.size() || cursor_index != result.explicit_cursors.size()) {
             throw BinderException("oracle_call_named_function received unexpected Oracle output values");
         }
+        // Kept, as oracle_execute keeps its work, once the reply has the shape the call declared.
+        session->Commit();
         if (!owned.empty()) {
             const auto handles = CallRegistryFor(context).Register(std::move(owned));
             for (idx_t index = 0; index < handles.size(); index++) {

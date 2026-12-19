@@ -1919,6 +1919,17 @@ void TestNamedCallRequestAndOutputs() {
                      "[{name: 'i', direction: 'in', type: 'number', value: '3'}])")
               ->HasError());
     CHECK(script->commits == 1);
+    // A reply that does not have the declared shape (here an extra cursor) fails
+    // before the commit, so the procedure's work goes with the session.
+    script->call_should_fail = false;
+    script->call_explicit_cursors = 1;
+    auto unexpected = database.Query("SELECT * FROM oracle_call_named('ora', 'app.compute', ["
+                                     "{name: 'i', direction: 'in', type: 'number', value: '3'},"
+                                     "{name: 'n', direction: 'out', type: 'number', value: NULL},"
+                                     "{name: 't', direction: 'out', type: 'varchar', value: NULL}])");
+    CHECK(unexpected->HasError() && unexpected->GetError().find("unexpected Oracle output") != std::string::npos);
+    CHECK(script->commits == 1);
+    script->call_explicit_cursors = 0;
 }
 
 // A REF CURSOR result becomes a connection-local handle that oracle_cursor
