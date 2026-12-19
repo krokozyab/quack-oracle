@@ -970,6 +970,17 @@ void TestReviewedResultShapes() {
     script->rows = {{Number("12")}};
     auto whole = database.Query("SELECT * FROM oracle_query('ora', 'SELECT ID FROM t')");
     CHECK(!whole->HasError() && whole->GetValue(0, 0) == duckdb::Value::BIGINT(12));
+    // A BC TIMESTAMP WITH TIME ZONE prints its sign before the year, not inside the zero fill.
+    oracle_scanner::OracleDateTime bc;
+    bc.year = -44;
+    bc.month = 3;
+    bc.day = 15;
+    bc.hour = 12;
+    bc.has_offset = true;
+    script->columns = {Column("T", 181)};
+    script->rows = {{oracle_scanner::EncodeOracleTimestamp(bc, true)}};
+    auto bc_text = database.Query("SELECT * FROM oracle_query('ora', 'SELECT T FROM t')");
+    CHECK(!bc_text->HasError() && bc_text->GetValue(0, 0).ToString() == "-0044-03-15 12:00:00+00:00");
     std::cout << "reviewed result shapes: name collisions end, fractional BIGINT refused" << std::endl;
 }
 

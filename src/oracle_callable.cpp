@@ -350,8 +350,12 @@ std::vector<oracle_scanner::OracleRowData> ReadMetadataRows(OracleSession &sessi
             }
             rows.push_back(row);
         }
-        if (batch.exhausted || rows.size() > 4096) {
+        if (batch.exhausted) {
             break;
+        }
+        if (rows.size() > 4096) {
+            // A partial signature would bind the wrong arguments; refuse instead.
+            throw IOException("%s returned more than 4096 rows", what);
         }
     }
     cursor->Close();

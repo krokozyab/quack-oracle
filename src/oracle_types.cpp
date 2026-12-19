@@ -254,7 +254,11 @@ LogicalType TypeFor(const OracleColumn &column) {
 
 std::string FormatDateTime(const oracle_scanner::OracleDateTime &value) {
     std::ostringstream result;
-    result << std::setfill('0') << std::setw(4) << value.year << '-' << std::setw(2)
+    // The sign first: a zero-filled width of a negative number puts the fill before it (00-1).
+    if (value.year < 0) {
+        result << '-';
+    }
+    result << std::setfill('0') << std::setw(4) << (value.year < 0 ? -value.year : value.year) << '-' << std::setw(2)
            << static_cast<unsigned>(value.month) << '-' << std::setw(2) << static_cast<unsigned>(value.day) << ' '
            << std::setw(2) << static_cast<unsigned>(value.hour) << ':' << std::setw(2)
            << static_cast<unsigned>(value.minute) << ':' << std::setw(2) << static_cast<unsigned>(value.second);
