@@ -970,6 +970,24 @@ void TestReviewedResultShapes() {
     script->rows = {{Number("12")}};
     auto whole = database.Query("SELECT * FROM oracle_query('ora', 'SELECT ID FROM t')");
     CHECK(!whole->HasError() && whole->GetValue(0, 0) == duckdb::Value::BIGINT(12));
+    // TIMESTAMP(9) reads as TIMESTAMP_NS, which starts in 1677: a day before is refused, a day after kept.
+    {
+        auto nanos_column = Column("T", 180);
+        nanos_column.scale = 9;
+        script->columns = {nanos_column};
+        oracle_scanner::OracleDateTime early;
+        early.year = 1677;
+        early.month = 9;
+        early.day = 20;
+        early.nanosecond = 500000000;
+        oracle_scanner::OracleDateTime late = early;
+        late.day = 22;
+        script->rows = {{oracle_scanner::EncodeOracleTimestamp(early, false)}};
+        CHECK(database.Query("SELECT * FROM oracle_query('ora', 'SELECT T FROM t')")->HasError());
+        script->rows = {{oracle_scanner::EncodeOracleTimestamp(late, false)}};
+        auto kept = database.Query("SELECT * FROM oracle_query('ora', 'SELECT T FROM t')");
+        CHECK(!kept->HasError() && kept->GetValue(0, 0).ToString() == "1677-09-22 00:00:00.5");
+    }
     // A BC TIMESTAMP WITH TIME ZONE prints its sign before the year, not inside the zero fill.
     oracle_scanner::OracleDateTime bc;
     bc.year = -44;
