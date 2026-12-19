@@ -477,6 +477,12 @@ std::vector<uint8_t> VectorImage(const Value &value, const OracleColumn &column)
         if (children.size() != 3 || children[0].IsNull() || children[1].IsNull() || children[2].IsNull()) {
             RefuseBind(column, value, "a sparse VECTOR needs its dimensions, indices and values");
         }
+        const auto is_list = [](const Value &child) {
+            return child.type().id() == LogicalTypeId::LIST || child.type().id() == LogicalTypeId::ARRAY;
+        };
+        if (!children[0].type().IsIntegral() || !is_list(children[1]) || !is_list(children[2])) {
+            RefuseBind(column, value, "a sparse VECTOR takes an integer dimensions and lists of indices and values");
+        }
         target.dimensions = children[0].GetValue<uint32_t>();
         for (const auto &index : VectorChildren(children[1])) {
             if (index.IsNull()) {

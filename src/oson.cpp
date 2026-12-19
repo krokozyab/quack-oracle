@@ -253,7 +253,8 @@ private:
         }
         position = ReadNameTable(position, field_count, hash_width, names_width, 1, names_size);
         if (long_names) {
-            if (field_count + long_count > 255 && field_id_width == 1) {
+            if ((field_count + long_count > 255 && field_id_width == 1) ||
+                (field_count + long_count > 65535 && field_id_width == 2)) {
                 Fail(ProtocolErrorKind::UNSUPPORTED, "has field names over 255 bytes that push the field count past one byte");
             }
             position = ReadNameTable(position, long_count, 2, long_offset_width, 2, long_names_size);
