@@ -6244,6 +6244,17 @@ void TestParallelScanShardsOneSnapshot() {
     for (size_t key = 1; key <= 100; key++) {
         CHECK(covered[key]);
     }
+    // A prepared scan reads a fresh SCN on every EXECUTE, not the one PREPARE saw.
+    const auto scn_reads = [&] {
+        return std::count_if(script->queries.begin(), script->queries.end(), [](const std::string &query) {
+            return query.find("get_system_change_number") != std::string::npos;
+        });
+    };
+    database.Run("PREPARE parallel_count AS SELECT count(*) FROM oracle_scan_parallel('ora', 'items', 'id', shards => 2);");
+    const auto prepared_reads = scn_reads();
+    database.Run("EXECUTE parallel_count;");
+    database.Run("EXECUTE parallel_count;");
+    CHECK(scn_reads() >= prepared_reads + 2);
 
     // A key that can be NULL is in no range at all, so those rows need a shard
     // of their own or the scan quietly returns fewer rows than the table has.

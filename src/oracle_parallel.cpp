@@ -20,6 +20,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/planner/binder.hpp"
 
 #include "oracle_scanner/call_builder.hpp"
 #include "oracle_scanner/session_factory.hpp"
@@ -166,6 +167,9 @@ unique_ptr<FunctionData> OracleParallelBind(ClientContext &context, TableFunctio
         shards = MinValue<idx_t>(MAX_SHARDS, MaxValue<idx_t>(1, context.db->NumberOfThreads()));
     }
 
+    // The SCN and the key ranges are read here, so a prepared statement must
+    // bind again on each EXECUTE or it would keep reading one old snapshot.
+    input.binder->SetAlwaysRequireRebind();
     auto session = OpenOracleSession(result->config, result->password);
     // One system change number, taken before any shard reads anything. Every
     // shard is pinned to it, so together they are one snapshot rather than
