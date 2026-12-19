@@ -34,6 +34,12 @@ void OracleTransactionSessionPool::CloseQuietly(const std::shared_ptr<OracleSess
     if (!session) {
         return;
     }
+    // A borrower, such as a scan with a cursor open on it, may be inside a call
+    // on another thread; closing tears the channel down under it. Drop this
+    // reference instead: the last owner's destructor closes the session.
+    if (session.use_count() > 1) {
+        return;
+    }
     try {
         session->Close();
     } catch (...) {

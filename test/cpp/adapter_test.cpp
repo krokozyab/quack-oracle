@@ -555,6 +555,11 @@ public:
     ~FakeSession() override {
         std::lock_guard<std::mutex> guard(script->record_lock);
         script->sessions_destroyed++;
+        // As NativeOracleSession's destructor: a session nobody closed closes now.
+        if (!closed) {
+            closed = true;
+            script->session_closes++;
+        }
     }
 
     std::unique_ptr<OracleCursor> Query(const std::string &sql, const std::vector<OracleBind> &binds) override {

@@ -7879,10 +7879,16 @@ static void TestTransactionPoolClosesWhatIsNotClean() {
     CHECK(fixture.opened[0]->closed);
 
     auto shared = pool->Acquire(nullptr);
-    const auto borrower = shared;
-    (void)borrower;
+    auto borrower = shared;
     CHECK(!pool->Release(std::move(shared)));
-    CHECK(fixture.opened[1]->closed);
+    // Not pooled, and not closed under the borrower either: its own last
+    // reference closes it (NativeOracleSession's destructor does).
+    CHECK(!fixture.opened[1]->closed && pool->Counters().idle == 0);
+    auto discarded = borrower;
+    pool->Discard(std::move(discarded));
+    CHECK(!fixture.opened[1]->closed);
+    borrower->Close();
+    borrower.reset();
 
     auto unbindable = pool->Acquire(nullptr);
     fixture.opened.back()->bindable = false;
