@@ -1152,18 +1152,26 @@ void RewriteOracleMerges(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
                 plain->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
                 RefuseOracleMerge();
             }
-            bool key_column = false;
+            // A key assignment is a no-op, and can be left out, only when every
+            // ON branch matched on that key: a row matched through another
+            // branch would have the key changed. Oracle refuses to update an ON
+            // column (ORA-38104), so such a MERGE is refused rather than sent.
+            idx_t branches_with_key = 0;
             for (const auto &branch : branches) {
                 for (const auto &key : branch) {
                     if (key.column == column) {
                         if (!Expression::Equals(*value, *key.value)) {
                             RefuseOracleMerge();
                         }
-                        key_column = true;
+                        branches_with_key++;
+                        break;
                     }
                 }
             }
-            if (key_column) {
+            if (branches_with_key != 0 && branches_with_key != branches.size()) {
+                RefuseOracleMerge();
+            }
+            if (branches_with_key != 0) {
                 continue;
             }
             assignments += std::string(assignments.empty() ? "" : ", ") + "t." + Quoted(bind->columns[column]) + "=" +
@@ -1309,6 +1317,16 @@ void OptimizeOraclePlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperat
 }
 
 } // namespace
+
+void RequireOracleWriteChecks(ClientContext &context) {
+    // The pre-optimizer pass refuses explicit DEFAULTs; with the optimizer off
+    // it never runs, and by physical planning the VALUES it would read have
+    // moved into the physical plan. Refuse the write rather than store NULL.
+    if (Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION)) {
+        throw NotImplementedException("Oracle INSERT and UPDATE need the optimizer, which checks for explicit DEFAULT "
+                                      "values; run PRAGMA enable_optimizer or use oracle_execute");
+    }
+}
 
 ScalarFunction OracleFinalizeAverageFunction() {
     ScalarFunction function(Identifier("__oracle_scanner_finalize_average"),

@@ -15,6 +15,7 @@
 #include "oracle_scanner/oson.hpp"
 #include "oracle_scanner/ttc_lob.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <cmath>
 #include <iomanip>
@@ -253,7 +254,11 @@ LogicalType TypeFor(const OracleColumn &column) {
 
 std::string FormatDateTime(const oracle_scanner::OracleDateTime &value) {
     std::ostringstream result;
-    result << std::setfill('0') << std::setw(4) << value.year << '-' << std::setw(2)
+    // The sign first: a zero-filled width of a negative number puts the fill before it (00-1).
+    if (value.year < 0) {
+        result << '-';
+    }
+    result << std::setfill('0') << std::setw(4) << (value.year < 0 ? -value.year : value.year) << '-' << std::setw(2)
            << static_cast<unsigned>(value.month) << '-' << std::setw(2) << static_cast<unsigned>(value.day) << ' '
            << std::setw(2) << static_cast<unsigned>(value.hour) << ':' << std::setw(2)
            << static_cast<unsigned>(value.minute) << ':' << std::setw(2) << static_cast<unsigned>(value.second);
@@ -286,13 +291,7 @@ bool OracleCalendarToDate(int32_t year, int32_t month, int32_t day, date_t &resu
     if (year == 0 || year < -4712 || month < 1 || month > 12 || day < 1 || day > 31) {
         return false;
     }
-    const int64_t a = (14 - month) / 12;
-    const int64_t y = int64_t(year) + 4800 - a;
-    const int64_t m = month + 12 * a - 3;
-    auto jdn = day + (153 * m + 2) / 5 + 365 * y + y / 4 - 32083;
-    if (year == -4712 && month <= 2) {
-        jdn++;
-    }
+    const auto jdn = oracle_scanner::OracleDayNumber(year, month, day);
     if (jdn >= GREGORIAN_START_JDN) {
         return false; // 1582-10-05..14: the days the calendar change skipped
     }
@@ -313,18 +312,9 @@ void DateToOracleCalendar(date_t date, int32_t &year, int32_t &month, int32_t &d
         day = 1;
         return;
     }
-    if (jdn <= 59) {
-        jdn--; // 4712 BC Jan 1 .. Feb 28, a year without Feb 29
-    }
-    const int64_t c = jdn + 32082;
-    const int64_t d = (4 * c + 3) / 1461;
-    const int64_t e = c - 1461 * d / 4;
-    const int64_t m = (5 * e + 2) / 153;
-    day = static_cast<int32_t>(e - (153 * m + 2) / 5 + 1);
-    month = static_cast<int32_t>(m + 3 - 12 * (m / 10));
     // The astronomical year is Oracle's; year 0, which Oracle has no date in,
     // is left 0 for its encoder to refuse.
-    year = static_cast<int32_t>(d - 4800 + m / 10);
+    oracle_scanner::OracleDateFromDayNumber(jdn, year, month, day);
 }
 
 // One Oracle date or timestamp as the DuckDB value its column maps to. The
@@ -462,6 +452,18 @@ Value VectorValueFor(const OracleColumn &column, oracle_scanner::OracleByteView 
                                              : Value::LIST(element_type, std::move(elements));
 }
 
+// The whole number a NUMBER mapped to BIGINT holds; a fraction or an overflow
+// means the dictionary and the value disagree, and is refused, not truncated.
+static int64_t WholeNumber(const std::string &text) {
+    int64_t value = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc() || parsed.ptr != end) {
+        throw InvalidInputException("Oracle NUMBER value exceeds its declared BIGINT mapping");
+    }
+    return value;
+}
+
 Value ValueFor(const OracleColumn &column, const std::optional<oracle_scanner::OracleByteView> &wire) {
     if (!wire) {
         return Value();
@@ -470,11 +472,7 @@ Value ValueFor(const OracleColumn &column, const std::optional<oracle_scanner::O
     case 2: {
         const auto mapping = MapNumber(column);
         if (mapping.kind == NumberMapping::BIGINT) {
-            try {
-                return Value::BIGINT(std::stoll(oracle_scanner::DecodeOracleNumber(*wire)));
-            } catch (const std::exception &) {
-                throw InvalidInputException("Oracle NUMBER value exceeds its declared BIGINT mapping");
-            }
+            return Value::BIGINT(WholeNumber(oracle_scanner::DecodeOracleNumber(*wire)));
         }
         const auto number = oracle_scanner::DecodeOracleNumber(*wire);
         if (mapping.kind == NumberMapping::DECIMAL) {
@@ -482,7 +480,8 @@ Value ValueFor(const OracleColumn &column, const std::optional<oracle_scanner::O
         }
         if (mapping.kind == NumberMapping::DOUBLE) {
             try {
-                return Value::DOUBLE(std::stod(number));
+                // DuckDB's cast, not std::stod, which reads the C locale's decimal point.
+                return Value(number).DefaultCastAs(LogicalType::DOUBLE, true);
             } catch (const std::exception &) {
                 throw InvalidInputException("Oracle NUMBER value does not fit a DOUBLE");
             }
@@ -804,13 +803,7 @@ void WriteOracleValue(Vector &vector, idx_t row, const OracleColumn &column,
                 FlatVector::GetDataMutable<int64_t>(vector)[row] = *integer;
                 return;
             }
-            int64_t value = 0;
-            try {
-                value = std::stoll(oracle_scanner::DecodeOracleNumber(*wire));
-            } catch (const std::exception &) {
-                through_value();
-                return;
-            }
+            const auto value = WholeNumber(oracle_scanner::DecodeOracleNumber(*wire));
             FlatVector::SetNull(vector, row, false);
             FlatVector::GetDataMutable<int64_t>(vector)[row] = value;
             return;
@@ -1032,10 +1025,12 @@ std::string OutputName(const OracleColumn &column, idx_t index, std::unordered_s
         return result;
     }
     const auto base = result;
-    do {
-        result = base + "_" + std::to_string(index + 1);
-    } while (!used.insert(result).second);
-    return result;
+    for (auto suffix = index + 1;; suffix++) {
+        result = base + "_" + std::to_string(suffix);
+        if (used.insert(result).second) {
+            return result;
+        }
+    }
 }
 
 } // namespace duckdb

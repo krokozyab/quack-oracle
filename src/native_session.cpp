@@ -661,7 +661,8 @@ uint64_t NativeOracleSession::Execute(const std::string &sql, const std::vector<
 
 void NativeOracleSession::ExecuteAdmin(const std::string &sql) {
     ValidateOracleAdmin(sql);
-    (void)ExecuteStatement(sql, {}, OracleSqlKind::ADMIN);
+    // Under the same failure and cancellation bookkeeping as every other call.
+    RunNativeOperation(*lifetime, [&]() { return ExecuteStatement(sql, {}, OracleSqlKind::ADMIN); });
 }
 
 uint64_t NativeOracleSession::ExecuteStatement(const std::string &sql, const std::vector<OracleBind> &binds,
@@ -719,7 +720,8 @@ uint64_t NativeOracleSession::ExecuteWithRowCount(const std::string &sql, const 
             count_name += "_";
         }
         ordered_binds.push_back({count_name, 2, BindDirection::BIND_OUT, std::nullopt, 22});
-        const auto block = "BEGIN " + sql + "; :" + count_name + " := SQL%ROWCOUNT; END;";
+        // The newline ends a trailing -- comment in sql, which would otherwise swallow the rest.
+        const auto block = "BEGIN " + sql + "\n; :" + count_name + " := SQL%ROWCOUNT; END;";
 
         const auto handle = statements.Open(OracleSqlKind::PLSQL);
         TtcExecuteBindsRequest execute;
@@ -854,7 +856,7 @@ std::vector<OracleBind> NativeOracleSession::ExecuteReturning(const std::string 
         // PL/SQL block is what puts it on the out-bind wire path, which is the one
         // that carries values back.
         auto ordered_binds = OrderOracleStatementBinds(sql, binds, OracleBindUse::CALL);
-        const auto block = "BEGIN " + sql + "; END;";
+        const auto block = "BEGIN " + sql + "\n; END;";
 
         const auto handle = statements.Open(OracleSqlKind::PLSQL);
         TtcExecuteBindsRequest execute;
@@ -980,23 +982,17 @@ OracleCallResult NativeOracleSession::Call(const OracleCallRequest &request) {
 void NativeOracleSession::Commit() {
     RequireOpen();
     const auto call = channel->LockCall();
-    try {
-        (void)connection->Ttc().Commit(NextSequence(),connection->TtcServerFieldVersion());
-    } catch (...) {
-        lifetime->exchange_failed = true;
-        throw;
-    }
+    RunNativeOperation(*lifetime, [&]() {
+        return connection->Ttc().Commit(NextSequence(), connection->TtcServerFieldVersion());
+    });
 }
 
 void NativeOracleSession::Rollback() {
     RequireOpen();
     const auto call = channel->LockCall();
-    try {
-        (void)connection->Ttc().Rollback(NextSequence(),connection->TtcServerFieldVersion());
-    } catch (...) {
-        lifetime->exchange_failed = true;
-        throw;
-    }
+    RunNativeOperation(*lifetime, [&]() {
+        return connection->Ttc().Rollback(NextSequence(), connection->TtcServerFieldVersion());
+    });
 }
 
 OracleIoStats NativeOracleSession::IoStats() const {
@@ -1014,7 +1010,11 @@ OracleIoStats NativeOracleSession::IoStats() const {
 bool NativeOracleSession::ReadyForReuse() const {
     return connection && connection->State() == OracleConnectionState::AUTHENTICATED && lifetime->open &&
            !lifetime->exchange_failed && lifetime->fetch_cancellation.CanUseConnection() &&
-           statements.OpenCount() == lifetime->queries.Size() && deadline_binding;
+           statements.OpenCount() == lifetime->queries.Size() && deadline_binding && !CancellationPending();
+}
+
+bool NativeOracleSession::CancellationPending() const {
+    return connection && connection->Ttc().CancellationPending();
 }
 
 bool NativeOracleSession::BindIoDeadline(std::shared_ptr<OracleIoDeadline> source) {

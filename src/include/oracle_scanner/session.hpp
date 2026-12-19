@@ -266,6 +266,12 @@ public:
     virtual bool ReadyForReuse() const {
         return false;
     }
+    // A cancel was sent and the server has not yet answered it with its reset.
+    // The break can then land on the next call, which fails with ORA-01013, so
+    // no pool keeps such a session.
+    virtual bool CancellationPending() const {
+        return false;
+    }
     // Points the session at another caller's IO deadline, or at none. Only a
     // session opened with a deadline binding can follow a new caller; it
     // answers false otherwise, and then it must not be reused. The source is

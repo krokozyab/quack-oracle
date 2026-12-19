@@ -108,6 +108,10 @@ OracleDateTime DecodeOracleTimestampView(OracleByteView wire) {
         }
         auto hour = static_cast<int16_t>(wire[11] & ~uint8_t(0x40U)) - 20;
         auto minute = static_cast<int16_t>(wire[12]) - 60;
+        // Each part on its own: +01:-30 and +00:90 sum to valid offsets but are not ones.
+        if (minute <= -60 || minute >= 60 || (hour > 0 && minute < 0) || (hour < 0 && minute > 0)) {
+            throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle time-zone offset minutes are invalid");
+        }
         result.offset_minutes = static_cast<int16_t>(hour * 60 + minute);
         result.has_offset = true;
     }
@@ -137,10 +141,50 @@ static void CivilFromDays(int64_t days, OracleDateTime &value) {
     value.year = static_cast<int32_t>(year_of_era + era * 400 + (month <= 2 ? 1 : 0));
 }
 
+static constexpr int64_t GREGORIAN_START_DAY = 2299161; // 1582-10-15
+static constexpr int64_t UNIX_EPOCH_DAY = 2440588;      // 1970-01-01
+
+int64_t OracleDayNumber(int32_t year, int32_t month, int32_t day) {
+    if (year > 1582 || (year == 1582 && (month > 10 || (month == 10 && day >= 15)))) {
+        return DaysFromCivil(year, month, day) + UNIX_EPOCH_DAY;
+    }
+    const int64_t a = (14 - month) / 12;
+    const int64_t y = int64_t(year) + 4800 - a;
+    const int64_t m = month + 12 * a - 3;
+    auto day_number = day + (153 * m + 2) / 5 + 365 * y + y / 4 - 32083;
+    if (year == -4712 && month <= 2) {
+        day_number++; // 4712 BC, Oracle's first year, has no Feb 29
+    }
+    return day_number;
+}
+
+void OracleDateFromDayNumber(int64_t day_number, int32_t &year, int32_t &month, int32_t &day) {
+    if (day_number >= GREGORIAN_START_DAY) {
+        OracleDateTime civil;
+        CivilFromDays(day_number - UNIX_EPOCH_DAY, civil);
+        year = civil.year;
+        month = civil.month;
+        day = civil.day;
+        return;
+    }
+    if (day_number <= 59) {
+        day_number--; // 4712 BC Jan 1 .. Feb 28, a year without Feb 29
+    }
+    const int64_t c = day_number + 32082;
+    const int64_t d = (4 * c + 3) / 1461;
+    const int64_t e = c - 1461 * d / 4;
+    const int64_t m = (5 * e + 2) / 153;
+    day = static_cast<int32_t>(e - (153 * m + 2) / 5 + 1);
+    month = static_cast<int32_t>(m + 3 - 12 * (m / 10));
+    year = static_cast<int32_t>(d - 4800 + m / 10);
+}
+
+// In Oracle's calendar, so 1500-02-29 + 0 minutes stays 1500-02-29 and a shift
+// across 1582-10-04/15 skips the ten days Oracle skips.
 static OracleDateTime ShiftedByMinutes(const OracleDateTime &value, int64_t shift) {
     auto result = value;
     int64_t minutes = static_cast<int64_t>(value.hour) * 60 + value.minute + shift;
-    int64_t days = DaysFromCivil(value.year, value.month, value.day);
+    int64_t days = OracleDayNumber(value.year, value.month, value.day);
     while (minutes < 0) {
         minutes += 1440;
         days--;
@@ -151,7 +195,16 @@ static OracleDateTime ShiftedByMinutes(const OracleDateTime &value, int64_t shif
     }
     result.hour = static_cast<uint8_t>(minutes / 60);
     result.minute = static_cast<uint8_t>(minutes % 60);
-    CivilFromDays(days, result);
+    if (days < 1) {
+        throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle date/time shifted before 4712 BC");
+    }
+    int32_t year;
+    int32_t month;
+    int32_t day;
+    OracleDateFromDayNumber(days, year, month, day);
+    result.year = year;
+    result.month = static_cast<uint8_t>(month);
+    result.day = static_cast<uint8_t>(day);
     return result;
 }
 
@@ -391,6 +444,10 @@ std::string DecodeOracleNumberView(OracleByteView wire) {
             throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle NUMBER contains an invalid base-100 digit");
         }
         groups.push_back(static_cast<uint8_t>(value));
+    }
+    if (groups[0] == 0) {
+        // Oracle writes no leading zero digit; one would print as "005".
+        throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle NUMBER has a leading zero base-100 digit");
     }
 
     std::string digits = std::to_string(groups[0]);

@@ -387,7 +387,9 @@ struct OracleQueryGlobalState final : GlobalTableFunctionState {
         if (!next_batch.valid()) {
             return;
         }
+        bool cancelled = false;
         if (next_batch.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            cancelled = true;
             try {
                 cursor->Cancel();
             } catch (...) {
@@ -397,6 +399,12 @@ struct OracleQueryGlobalState final : GlobalTableFunctionState {
             // Its rows are not wanted; whether it ended cleanly is.
             static_cast<void>(next_batch.get());
         } catch (...) {
+            session.Poison();
+        }
+        // A cancel can reach the server after the fetch it meant to stop has
+        // already answered, and then waits to break the next call. The session
+        // is not pooled with that pending.
+        if (cancelled) {
             session.Poison();
         }
     }
@@ -665,6 +673,14 @@ struct OracleScanOpening {
 };
 //! Installs the plan rewrites for attached tables (src/oracle_optimizer.cpp).
 void RegisterOracleOptimizer(DatabaseInstance &db);
+//! Refuses an attached INSERT or UPDATE when the optimizer extension, which
+//! refuses explicit DEFAULT values in them, does not run.
+void RequireOracleWriteChecks(ClientContext &context);
+//! Opens a cursor so that an interrupt of the caller cancels it on the server
+//! and, when the server does not answer, expires the wait; an interrupted open
+//! throws DuckDB's InterruptException.
+std::unique_ptr<OracleCursor> OpenOracleCursorInterruptibly(ClientContext &context, OracleSession &session,
+                                                            const std::function<std::unique_ptr<OracleCursor>()> &open);
 //! The finalizer of an AVG computed from an Oracle SUM and COUNT. Registered so
 //! a plan holding it can be deserialized; only the optimizer places it.
 ScalarFunction OracleFinalizeAverageFunction();
@@ -673,6 +689,10 @@ unique_ptr<GlobalTableFunctionState> OracleAggregateInit(ClientContext &context,
                                                          TableFunctionInitInput &input);
 
 void OverlayDictionaryColumn(OracleColumn &described, const OracleColumn &dictionary);
+//! Refuses a described column whose wire type, precision, scale or character
+//! form is not what the dictionary said when the table was attached.
+void RequireDescribedAsInDictionary(const std::string &object_name, const OracleColumn &dictionary,
+                                    const OracleColumn &actual);
 //! The change number to read a heap table at, or empty when it cannot be pinned
 //! (a view, an index-organized, clustered or temporary table, or no flashback).
 //! The change number every scan of this statement reads at when oracle_consistent_read is on, else empty.

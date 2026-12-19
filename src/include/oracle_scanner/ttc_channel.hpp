@@ -41,6 +41,9 @@ public:
     // markers during a call. The reader that owns the in-flight response
     // completes the subsequent RESET exchange.
     void Cancel();
+    bool CancellationPending() const {
+        return cancellation_requested.load();
+    }
     // The negotiated TTC field version, which decides the shape of every request header.
     void SetWireFieldVersion(uint8_t field_version) { wire_field_version = field_version; }
     void Send(const std::vector<uint8_t> &message);
@@ -71,7 +74,8 @@ private:
     bool oob_acknowledged = false;
     bool first_response_received = false;
     std::atomic<bool> cancellation_requested {false};
-    std::mutex outbound_mutex;
+    // Timed, so a cancel waits a bounded time behind a write that is stuck.
+    std::timed_mutex outbound_mutex;
     std::recursive_mutex call_mutex;
 };
 

@@ -951,7 +951,7 @@ struct OracleAttachedState {
         }
         const auto point = [](const OracleColumn &column, const std::vector<uint8_t> &raw) -> std::optional<double> {
             if (column.oracle_type == 2) {
-                return std::stod(oracle_scanner::DecodeOracleNumber(raw));
+                return Value(oracle_scanner::DecodeOracleNumber(raw)).DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
             }
             if (column.oracle_type == 12 || column.oracle_type == 180) {
                 const auto value = column.oracle_type == 12 ? oracle_scanner::DecodeOracleDate(raw)
@@ -1049,6 +1049,22 @@ struct OracleAttachedState {
     // provides the type metadata required by the current ATTACH surface. The
     // native zero-row SELECT path is independently live-verified, but it does
     // not yet provide the exact Oracle type mapping this catalog path needs.
+    // True when the whole-schema column load is complete and has no columns for
+    // the name: such a listed object cannot become a table entry, and DuckDB
+    // treats a listed name it cannot create as a fatal error.
+    bool ListedWithoutColumns(const std::string &object_name) const {
+        std::lock_guard<std::mutex> lock(metadata_lock);
+        RefreshMetadataLocked();
+        if (!metadata_loaded) {
+            LoadSchemaColumnsLocked();
+        }
+        if (!metadata_complete) {
+            return false;
+        }
+        const auto entry = column_cache.find(object_name);
+        return entry == column_cache.end() || entry->second.empty();
+    }
+
     std::vector<OracleColumn> TryDescribe(const std::string &object_name) const {
         std::lock_guard<std::mutex> lock(metadata_lock);
         RefreshMetadataLocked();
@@ -1416,7 +1432,9 @@ public:
     vector<Identifier> GetDefaultEntries() override {
         vector<Identifier> result;
         for (auto &name : state->ListObjects()) {
-            result.emplace_back(name);
+            if (!state->ListedWithoutColumns(name)) {
+                result.emplace_back(name);
+            }
         }
         return result;
     }
@@ -1595,6 +1613,12 @@ std::string CreateDdl(const CreateTableInfo &info, const std::string &owner) {
         !info.partition_keys.empty() || !info.sort_keys.empty()) {
         throw NotImplementedException(
             "Oracle CREATE does not support TEMPORARY, OR REPLACE, partitioning or table options");
+    }
+    // Physical() skips generated columns, so DdlColumn never sees them.
+    for (const auto &column : info.columns.Logical()) {
+        if (column.Generated()) {
+            throw NotImplementedException("Oracle CREATE does not support generated columns");
+        }
     }
     std::string list;
     for (const auto &column : info.columns.Physical()) {
@@ -1958,6 +1982,9 @@ public:
         }
         const auto name = state->ResolveObjectName(info.GetQualifiedName().Name().GetIdentifierName());
         if (name.empty()) {
+            if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+                return; // ALTER TABLE IF EXISTS on a table that is not there
+            }
             throw CatalogException("Oracle table not found");
         }
         auto &alter = info.Cast<AlterTableInfo>();
@@ -2076,6 +2103,7 @@ public:
 
     PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
                                  optional_ptr<PhysicalOperator> plan) override {
+        RequireOracleWriteChecks(context);
         auto &table = op.table.Cast<OracleAttachedTableEntry>();
         return PlanOracleInsert(context, planner, op, plan, table.OracleColumns(),
                                 table.WriteTarget(static_cast<const std::string &>(GetAttached().GetName())));
@@ -2095,6 +2123,7 @@ public:
 
     PhysicalOperator &PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
                                  PhysicalOperator &plan) override {
+        RequireOracleWriteChecks(context);
         auto &table = op.table.Cast<OracleAttachedTableEntry>();
         return PlanOracleUpdate(context, planner, op, plan, table.OracleColumns(),
                                 table.WriteTarget(static_cast<const std::string &>(GetAttached().GetName())));
@@ -2750,32 +2779,7 @@ std::vector<OracleColumn> ProjectedDescribe(const OracleQueryBindData &bind, con
             continue;
         }
         const auto &dictionary = bind.columns[selected[index]];
-        const auto &actual = columns[index];
-        const auto character_form = [](const OracleColumn &column) {
-            // The dictionary gives a character column no form; the describe says 1.
-            return (column.oracle_type == 1 || column.oracle_type == 96 || column.oracle_type == 112 ||
-                    column.oracle_type == 8) &&
-                           column.character_set_form == 0
-                       ? uint8_t(1)
-                       : column.character_set_form;
-        };
-        const auto number_scale = [](const OracleColumn &column) {
-            // Unconstrained NUMBER is described with either 0 or -127 scale.
-            return column.precision == 0 && column.scale == -127 ? 0 : column.scale;
-        };
-        const bool number_changed = dictionary.oracle_type == 2 &&
-            (actual.precision != dictionary.precision || number_scale(actual) != number_scale(dictionary));
-        const bool temporal_changed = (dictionary.oracle_type == 180 || dictionary.oracle_type == 181 ||
-                                       dictionary.oracle_type == 231 || dictionary.oracle_type == 182 ||
-                                       dictionary.oracle_type == 183) && actual.scale != dictionary.scale;
-        if (dictionary.oracle_type != 0 &&
-            (actual.oracle_type != dictionary.oracle_type || number_changed || temporal_changed ||
-             character_form(actual) != character_form(dictionary) ||
-             ((dictionary.oracle_type == 1 || dictionary.oracle_type == 96) &&
-              MappedType(actual) != MappedType(dictionary)))) {
-            throw IOException("Oracle ATTACH table '%s' column '%s' wire type changed or its precision, scale or character form changed; DETACH and ATTACH to refresh its schema",
-                              bind.object_name, dictionary.name);
-        }
+        RequireDescribedAsInDictionary(bind.object_name, dictionary, columns[index]);
         if (columns[index].name != dictionary.name) {
             throw IOException("Oracle ATTACH table '%s' returned column '%s' where '%s' was selected",
                               bind.object_name, columns[index].name, dictionary.name);
@@ -3095,6 +3099,35 @@ void OverlayDictionaryColumn(OracleColumn &described, const OracleColumn &dictio
         }
 }
 
+void RequireDescribedAsInDictionary(const std::string &object_name, const OracleColumn &dictionary,
+                                    const OracleColumn &actual) {
+    const auto character_form = [](const OracleColumn &column) {
+        // The dictionary gives a character column no form; the describe says 1.
+        return (column.oracle_type == 1 || column.oracle_type == 96 || column.oracle_type == 112 ||
+                column.oracle_type == 8) &&
+                       column.character_set_form == 0
+                   ? uint8_t(1)
+                   : column.character_set_form;
+    };
+    const auto number_scale = [](const OracleColumn &column) {
+        // Unconstrained NUMBER is described with either 0 or -127 scale.
+        return column.precision == 0 && column.scale == -127 ? 0 : column.scale;
+    };
+    const bool number_changed = dictionary.oracle_type == 2 &&
+        (actual.precision != dictionary.precision || number_scale(actual) != number_scale(dictionary));
+    const bool temporal_changed = (dictionary.oracle_type == 180 || dictionary.oracle_type == 181 ||
+                                   dictionary.oracle_type == 231 || dictionary.oracle_type == 182 ||
+                                   dictionary.oracle_type == 183) && actual.scale != dictionary.scale;
+    if (dictionary.oracle_type != 0 &&
+        (actual.oracle_type != dictionary.oracle_type || number_changed || temporal_changed ||
+         character_form(actual) != character_form(dictionary) ||
+         ((dictionary.oracle_type == 1 || dictionary.oracle_type == 96) &&
+          MappedType(actual) != MappedType(dictionary)))) {
+        throw IOException("Oracle ATTACH table '%s' column '%s' wire type changed or its precision, scale or character form changed; DETACH and ATTACH to refresh its schema",
+                          object_name, dictionary.name);
+    }
+}
+
 void OpenProjectedScan(ClientContext &context, OracleQueryBindData &bind, const std::vector<column_t> &selected,
                        OracleSessionHandle &session, std::unique_ptr<OracleCursor> &cursor,
                        std::vector<OracleColumn> &columns, bool schema_only, OracleScanOpening *opening) {
@@ -3133,9 +3166,10 @@ void OpenProjectedScan(ClientContext &context, OracleQueryBindData &bind, const 
             for (const auto column : selected) {
                 projected.push_back(column < bind.columns.size() ? bind.columns[column] : OracleColumn());
             }
-            cursor = OpenOracleScalarRead(session.Get(), sql, projected);
+            cursor = OpenOracleCursorInterruptibly(context, session.Get(),
+                                                   [&] { return OpenOracleScalarRead(session.Get(), sql, projected); });
         } else {
-            cursor = session->Query(sql, {});
+            cursor = OpenOracleCursorInterruptibly(context, session.Get(), [&] { return session->Query(sql, {}); });
         }
         if (opening) {
             opening->sql = sql;
@@ -3143,6 +3177,9 @@ void OpenProjectedScan(ClientContext &context, OracleQueryBindData &bind, const 
             opening->query_nanoseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - query_started).count());
         }
+    } catch (const InterruptException &) {
+        session.Poison();
+        throw;
     } catch (const std::exception &error) {
         session.Poison();
         throw IOException("Oracle ATTACH could not open table '%s': %s", bind.object_name, error.what());

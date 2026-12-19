@@ -102,6 +102,10 @@ bool ValidatedOracleSession::ReadyForReuse() const {
     return inner && inner->ReadyForReuse();
 }
 
+bool ValidatedOracleSession::CancellationPending() const {
+    return inner && inner->CancellationPending();
+}
+
 bool ValidatedOracleSession::BindIoDeadline(std::shared_ptr<OracleIoDeadline> source) {
     return inner && inner->BindIoDeadline(std::move(source));
 }

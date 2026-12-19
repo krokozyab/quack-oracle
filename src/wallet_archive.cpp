@@ -71,6 +71,10 @@ std::string ReadWalletFile(const std::string &path, size_t maximum_size, const c
         throw ProtocolError(ProtocolErrorKind::INVALID_STATE,
                             std::string("could not determine ") + description + " size");
     }
+    // Compared before the cast, which could narrow a large offset to a small size.
+    if (end == 0 || static_cast<uint64_t>(end) > maximum_size) {
+        throw ProtocolError(ProtocolErrorKind::LIMIT_EXCEEDED, std::string(description) + " exceeds the supported size");
+    }
     const auto size = static_cast<size_t>(end);
     if (size == 0 || size > maximum_size) {
         throw ProtocolError(ProtocolErrorKind::LIMIT_EXCEEDED, std::string(description) + " exceeds the supported size");

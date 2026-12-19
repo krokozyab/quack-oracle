@@ -83,6 +83,7 @@
 #include "oracle_scanner/ttc_row_data.hpp"
 #include "oracle_scanner/ttc_negotiation.hpp"
 #include "oracle_scanner/ttc_o5logon.hpp"
+#include "oracle_scanner/ttc_row_shape.hpp"
 #include "oracle_scanner/session_factory.hpp"
 #include "oracle_scanner/session_pool.hpp"
 #include "oracle_scanner/value_codec.hpp"
@@ -302,6 +303,10 @@ static void TestWalletArchive() {
     CHECK(ParseConnectDescriptor(FindTnsAliasDescriptor(shared_entry, "UNIT_B")).service_name == "s");
     CHECK(ParseConnectDescriptor(FindTnsAliasDescriptor(shared_entry, "unit_d")).service_name == "s2");
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)FindTnsAliasDescriptor(shared_entry, "unit"); });
+    // A second, unterminated definition of a found alias refuses instead of looping.
+    ExpectError(ProtocolErrorKind::MALFORMED, [&] {
+        (void)FindTnsAliasDescriptor("MYDB = (DESCRIPTION=(A=1))\nMYDB = (DESCRIPTION=(A=2)\n", "mydb");
+    });
     WriteWalletArchiveForTest(duplicate_path, {{"ewallet.pem", pem}, {"ewallet.pem", pem}});
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)ReadWalletPemArchive(duplicate_path); });
     WriteWalletArchiveForTest(nested_path, {{"wallet/ewallet.pem", pem}});
@@ -576,6 +581,8 @@ static void TestConnectPackets() {
 
 static void TestConnectHandshake() {
     std::vector<uint8_t> accept_payload(37);
+    accept_payload[0] = 0x01;
+    accept_payload[1] = 0x3e; // version 318: the SDU is the 32-bit field at 24
     accept_payload[26] = 0x20;
     accept_payload[27] = 0x00;
     accept_payload[36] = 1;
@@ -586,6 +593,16 @@ static void TestConnectHandshake() {
     TnsPacketStream accepted_packets(accepted, false);
     auto result = RunTnsConnect(accepted_packets, "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=X)))");
     CHECK(result.disposition == TnsConnectDisposition::ACCEPTED && result.negotiated_sdu == 8192 && result.check_oob);
+    {
+        // Offset 26 is only the low half of the 32-bit SDU at 24; a value past
+        // 65535 is not one this client asked for, and must not be read as 8192.
+        auto wide = accept_payload;
+        wide[25] = 0x01;
+        FragmentedStream wide_stream(EncodeTnsPacket(TnsPacketType::ACCEPT, 0, wide, false));
+        TnsPacketStream wide_packets(wide_stream, false);
+        ExpectError(ProtocolErrorKind::MALFORMED,
+                    [&] { (void)RunTnsConnect(wide_packets, "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=X)))"); });
+    }
     const auto first_packet_length = ReadUInt16(accepted.output, 0);
     CHECK(DecodeTnsPacket(std::vector<uint8_t>(accepted.output.begin(), accepted.output.begin() + first_packet_length), false).type ==
            TnsPacketType::CONNECT);
@@ -732,6 +749,94 @@ static void TestStatementChannelJoinsFragmentedResponse() {
     CHECK(decoded.completed && decoded.exhausted);
     CHECK(decoded.rows.size() == 1 && decoded.rows[0][0].has_value());
     CHECK(DecodeOracleNumber(*decoded.rows[0][0]) == "7");
+
+    // The same response split at every byte, not only where a value ends.
+    for (size_t at = 1; at < bytes.size(); at++) {
+        std::vector<uint8_t> split_inbound;
+        for (const auto &part : {std::vector<uint8_t>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(at)),
+                                 std::vector<uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.end())}) {
+            for (const auto &packet : EncodeTnsDataPackets(part, true, 512, 0)) {
+                split_inbound.insert(split_inbound.end(), packet.begin(), packet.end());
+            }
+        }
+        FragmentedStream split_stream(split_inbound, 7);
+        TnsPacketStream split_packets(split_stream, true, 512);
+        TtcChannel split_channel(split_packets, 512, 1U << 20U);
+        OracleStatementRegistry split_statements;
+        TtcStatementChannel split_statement_channel(split_channel, split_statements);
+        const auto split_handle = split_statements.Open(OracleSqlKind::QUERY);
+        split_statements.BindRemoteCursor(split_handle, 42);
+        split_statements.MarkExecuted(split_handle, true);
+        split_statements.BeginFetch(split_handle);
+        try {
+            const auto again = split_statement_channel.ReceiveDecodedFetchResponse(split_handle, {column});
+            CHECK(again.completed && again.exhausted && again.rows.size() == 1 &&
+                  DecodeOracleNumber(*again.rows[0][0]) == "7");
+        } catch (const std::exception &error) {
+            std::cerr << "fetch response split at " << at << " of " << bytes.size() << ": " << error.what() << "\n";
+            CHECK(false);
+        }
+    }
+}
+
+// The shape a live 19c and Free 23ai both answered a cancel with during a fetch
+// (native_cancel_midstream): part of the fetch response, the server's RESET
+// marker, then a TTIOER with ORA-01013. The partial response is abandoned; the
+// error is raised, rather than appended to the half-read row as more of it,
+// which left the fetch waiting until the read timed out.
+static void TestCancelDuringAFetchResponse() {
+    const OracleColumn column {"N", 2, 0, 0, 0, true};
+    ByteWriter partial;
+    partial.WriteByte(6).WriteByte(0).WriteUB2(0).WriteUB4(0).WriteUB4(1);
+    partial.WriteUB2(0).WriteUB4(0).WriteUB4(0);
+    partial.WriteByte(TTC_MESSAGE_ROW_DATA).WriteByte(0x05).WriteByte(0xc1); // a NUMBER cut short
+    ByteWriter error;
+    error.WriteByte(TTC_MESSAGE_ERROR).WriteUB4(0).WriteUB2(0).WriteUB4(0);
+    error.WriteUB2(0).WriteUB2(0).WriteUB2(0).WriteUB4(42).WriteUB4(0);
+    error.WriteByte(0).WriteByte(0).WriteByte(0).WriteByte(0).WriteByte(0).WriteByte(0);
+    error.WriteUB4(0).WriteUB2(0).WriteByte(0).WriteUB4(0).WriteUB2(0);
+    error.WriteUB4(0).WriteByte(0).WriteByte(0).WriteUB2(0).WriteUB4(0).WriteByte(0);
+    error.WriteUB2(0).WriteUB4(0).WriteUB2(0).WriteUB4(1013).WriteUB8(0);
+    const std::string text = "ORA-01013: user requested cancel of current operation\n";
+    error.WriteLengthPrefixed(std::vector<uint8_t>(text.begin(), text.end()));
+
+    // Our cancel answered by the server's RESET, and the server's own BREAK then RESET.
+    for (const bool client_cancelled : {true, false}) {
+        std::vector<uint8_t> inbound;
+        for (const auto &packet : EncodeTnsDataPackets(partial.Data(), true, 512, 0)) {
+            inbound.insert(inbound.end(), packet.begin(), packet.end());
+        }
+        if (!client_cancelled) {
+            const auto server_break = EncodeTnsPacket(TnsPacketType::MARKER, 0x20, {0x01, 0x00, 0x01}, true);
+            inbound.insert(inbound.end(), server_break.begin(), server_break.end());
+        }
+        const auto reset = EncodeTnsPacket(TnsPacketType::MARKER, 0x20, {0x01, 0x00, 0x02}, true);
+        inbound.insert(inbound.end(), reset.begin(), reset.end());
+        for (const auto &packet : EncodeTnsDataPackets(error.Data(), true, 512, 0)) {
+            inbound.insert(inbound.end(), packet.begin(), packet.end());
+        }
+        FragmentedStream stream(inbound, 7);
+        TnsPacketStream packets(stream, true, 512);
+        TtcChannel channel(packets, 512, 1U << 20U, true, false);
+        if (client_cancelled) {
+            channel.Cancel(); // in-band INTERRUPT, as both servers were sent
+        }
+        OracleStatementRegistry statements;
+        TtcStatementChannel statement_channel(channel, statements);
+        const auto handle = statements.Open(OracleSqlKind::QUERY);
+        statements.BindRemoteCursor(handle, 42);
+        statements.MarkExecuted(handle, true);
+        statements.BeginFetch(handle);
+        bool cancelled = false;
+        try {
+            (void)statement_channel.ReceiveDecodedFetchResponse(handle, {column});
+        } catch (const ProtocolError &failure) {
+            cancelled = failure.Kind() == ProtocolErrorKind::INVALID_STATE &&
+                        std::string(failure.what()).find("ORA-01013") != std::string::npos;
+        }
+        CHECK(cancelled);
+        CHECK(!channel.CancellationPending());
+    }
 }
 
 static void TestSinkValueFailureDoesNotRequestAnotherFragment() {
@@ -823,6 +928,15 @@ static void TestStatementChannelJoinsFragmentedExecuteResponse() {
     statement_channel.ExecuteNoBinds(handle, request);
 
     const auto decoded = statement_channel.ReceiveDecodedExecuteResponse(handle);
+    // A session-state report ahead of the describe, as 23ai sends behind a request
+    // that carried end-to-end attributes, is skipped as the other decoders skip it.
+    {
+        std::vector<uint8_t> reported {0x17, 0x01}; // query cache invalidation, no payload
+        reported.insert(reported.end(), response.Data().begin(), response.Data().end());
+        const auto with_report = DecodeTtcExecuteResponse(reported, 12, 12, 1);
+        CHECK(with_report.columns.size() == 1 && with_report.rows.size() == 1 &&
+              with_report.bytes_consumed == decoded.bytes_consumed + 2);
+    }
     CHECK(decoded.columns.size() == 1 && decoded.rows.size() == 1 && decoded.completion &&
           decoded.completion->cursor_id == 42 && DecodeOracleNumber(*decoded.rows[0][0]) == "7");
     for (const bool fresh_describe : {false, true}) {
@@ -2776,6 +2890,18 @@ static void TestValueCodecs() {
     auto timestamp = DecodeOracleTimestamp(EncodeOracleTimestamp(value, true));
     CHECK(timestamp.nanosecond == value.nanosecond);
     CHECK(timestamp.offset_minutes == value.offset_minutes);
+    value.offset_minutes = -330;
+    CHECK(DecodeOracleTimestamp(EncodeOracleTimestamp(value, true)).offset_minutes == -330);
+    value.offset_minutes = -30;
+    CHECK(DecodeOracleTimestamp(EncodeOracleTimestamp(value, true)).offset_minutes == -30);
+    value.offset_minutes = 240;
+    // +01:-30 and +00:+90 add up to real offsets, but are not encodings of one.
+    for (const auto &[hour_byte, minute_byte] : std::vector<std::pair<uint8_t, uint8_t>>{{21, 30}, {20, 150}, {19, 90}}) {
+        auto bytes = EncodeOracleTimestamp(value, true);
+        bytes[11] = hour_byte;
+        bytes[12] = minute_byte;
+        ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)DecodeOracleTimestamp(bytes); });
+    }
 
     // The decoded fields are UTC; the wall clock adds the offset back, across
     // a day, a month, a year and a leap day, in both directions.
@@ -2804,6 +2930,23 @@ static void TestValueCodecs() {
     CHECK(utc_of({2027, 1, 1, 2, 0, 0, 0, 0, false}, 180) == "2026-12-31 23:0:0.0");
     CHECK(utc_of({2026, 12, 31, 20, 30, 0, 0, 0, false}, -330) == "2027-1-1 2:0:0.0");
     CHECK(utc_of({2026, 6, 1, 8, 0, 0, 0, 0, false}, 0) == "2026-6-1 8:0:0.0");
+    // In Oracle's calendar: 1500 is a Julian leap year, and 1582-10-05..14 do not exist.
+    CHECK(utc_of({1500, 2, 29, 12, 0, 0, 0, 0, false}, 0) == "1500-2-29 12:0:0.0");
+    CHECK(utc_of({1500, 3, 1, 1, 0, 0, 0, 0, false}, 120) == "1500-2-29 23:0:0.0");
+    CHECK(utc_of({1582, 10, 15, 0, 30, 0, 0, 0, false}, 60) == "1582-10-4 23:30:0.0");
+    CHECK(utc_of({1582, 10, 4, 23, 30, 0, 0, 0, false}, -60) == "1582-10-15 0:30:0.0");
+    CHECK(utc_of({-1, 1, 1, 0, 30, 0, 0, 0, false}, 60) == "-2-12-31 23:30:0.0");
+    for (const auto &[year, month, day] : std::vector<std::tuple<int32_t, int32_t, int32_t>>{
+             {-4712, 1, 1}, {-4712, 3, 1}, {-1, 12, 31}, {1, 1, 1}, {1500, 2, 29}, {1582, 10, 4}, {1582, 10, 15},
+             {2000, 2, 29}, {9999, 12, 31}}) {
+        int32_t y = 0;
+        int32_t m = 0;
+        int32_t d = 0;
+        OracleDateFromDayNumber(OracleDayNumber(year, month, day), y, m, d);
+        CHECK(y == year && m == month && d == day);
+    }
+    CHECK(OracleDayNumber(1582, 10, 15) == OracleDayNumber(1582, 10, 4) + 1);
+    CHECK(OracleDayNumber(1970, 1, 1) == 2440588 && OracleDayNumber(-4712, 1, 1) == 1);
     CHECK(ParseOracleZoneOffset("+03:00") == std::optional<int16_t>(180));
     CHECK(ParseOracleZoneOffset("-05:30") == std::optional<int16_t>(-330));
     CHECK(ParseOracleZoneOffset("+00:00") == std::optional<int16_t>(0));
@@ -2836,6 +2979,8 @@ static void TestValueCodecs() {
     ExpectError(ProtocolErrorKind::MALFORMED, [] { EncodeOracleNumber("1.2.3"); });
     ExpectError(ProtocolErrorKind::LIMIT_EXCEEDED, [] { EncodeOracleNumber("1e1000"); });
     ExpectError(ProtocolErrorKind::MALFORMED, [] { DecodeOracleNumber({193, 1}); });
+    // A leading zero base-100 digit is not a form Oracle writes (it printed as "005").
+    ExpectError(ProtocolErrorKind::MALFORMED, [] { DecodeOracleNumber({194, 1, 6}); });
 }
 
 class TestCursor : public OracleCursor {
@@ -2913,6 +3058,8 @@ static void TestProcedureCallBuilder() {
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { BuildOracleCallBlock(function_request); });
     ExpectError(ProtocolErrorKind::MALFORMED, [] { ParseOracleCallableName("app.proc; DELETE FROM x"); });
     ExpectError(ProtocolErrorKind::MALFORMED, [] { ParseOracleCallableName("\"unterminated"); });
+    ExpectError(ProtocolErrorKind::MALFORMED, [] { ParseOracleCallableName("app.proc."); });
+    ExpectError(ProtocolErrorKind::MALFORMED, [] { (void)SplitOracleCallableName("app."); });
     ExpectError(ProtocolErrorKind::MALFORMED, [&] {
         BuildOracleProcedureCallBlock("app.proc", {{"p", 0, BindDirection::BIND_IN, std::nullopt},
                                                      {"P", 0, BindDirection::BIND_IN, std::nullopt}});
@@ -3077,6 +3224,10 @@ public:
     void SetStatementCacheEnabled(bool enabled) override {
         cache_settings.push_back(enabled);
     }
+    bool CancellationPending() const override {
+        return cancel_pending;
+    }
+    bool cancel_pending = false;
     std::vector<bool> cache_settings;
     std::unique_ptr<OracleCursor> Query(const std::string &, const std::vector<OracleBind> &) override {
         queries++;
@@ -4176,6 +4327,55 @@ static void TestLiveTnsNegotiation() {
         reusable->Close();
         native->Close();
     }
+    if (stage && std::string(stage) == "native_cancel_midstream") {
+        // A cancel that lands while a fetch response is still arriving: each
+        // row costs the server a scan of ALL_OBJECTS, and each is 2000 bytes,
+        // so one fetch spreads over many DATA packets and seconds.
+        auto native = NativeOracleSession::Connect(config, RequiredEnvironment("ORA19C_PASSWORD"));
+        auto cursor = native->Query("SELECT (SELECT COUNT(*) FROM all_objects o WHERE o.object_id < g.n + 1000000) c, "
+                                    "RPAD(TO_CHAR(g.n), 2000, 'x') pad "
+                                    "FROM (SELECT LEVEL n FROM dual CONNECT BY LEVEL <= 100000) g",
+                                    {});
+        std::exception_ptr failure;
+        size_t fetched = 0;
+        std::thread reader([&] {
+            try {
+                for (;;) {
+                    const auto batch = cursor->Fetch(500);
+                    fetched += batch.rows.size();
+                    if (batch.exhausted) {
+                        break;
+                    }
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        const auto cancelled_at = std::chrono::steady_clock::now();
+        native->Cancel();
+        reader.join();
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                  cancelled_at);
+        std::string outcome = "no error";
+        if (failure) {
+            try {
+                std::rethrow_exception(failure);
+            } catch (const ProtocolError &error) {
+                outcome = std::string("kind ") + std::to_string(static_cast<int>(error.Kind())) + ": " + error.what();
+            } catch (const std::exception &error) {
+                outcome = error.what();
+            }
+        }
+        std::cout << "midstream cancel: " << fetched << " rows before, ended after " << waited.count()
+                  << " ms with " << outcome << std::endl;
+        CHECK(outcome.find("ORA-01013") != std::string::npos);
+        auto reusable = native->Query("SELECT 42 FROM dual", {});
+        const auto batch = reusable->Fetch(1);
+        CHECK(batch.rows.size() == 1 && batch.rows[0][0] && DecodeOracleNumber(*batch.rows[0][0]) == "42");
+        reusable->Close();
+        native->Close();
+    }
     if (stage && std::string(stage) == "native_session_binds") {
         auto native = NativeOracleSession::Connect(config, RequiredEnvironment("ORA19C_PASSWORD"));
         const std::vector<OracleBind> binds = {
@@ -4491,6 +4691,50 @@ static void TestLobLocatorsSurviveARowContinuation() {
     // Every row holds a different locator: they are per value, not a template.
     CHECK(*decoded.rows[0][0] != *decoded.rows[1][0]);
     CHECK(decoded.exhausted);
+}
+
+// A wide continuation where both count encodings decode: UB2 02 01 01 (257)
+// with its bitmap at byte 4, and little-endian 02 01 (258) with its bitmap at
+// byte 3. Taking the first reading merged 258 columns where 257 changed.
+// Two callers expire one deadline; the first to finish must not lift the expiry the other waits on.
+static void TestIoDeadlineExpiryIsCounted() {
+    OracleIoDeadline source;
+    const auto later = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    source.Set(later);
+    source.Expire();
+    source.Expire();
+    source.Release();
+    CHECK(source.Get() && *source.Get() <= std::chrono::steady_clock::now());
+    source.Release();
+    CHECK(source.Get() == OracleIoDeadline::Deadline(later));
+    source.Release(); // an extra Release does not go below zero
+    CHECK(source.Get() == OracleIoDeadline::Deadline(later));
+}
+
+static void TestWideContinuationAmbiguousCount() {
+    // Static, so the lambda below reads it without a capture: MSVC requires one for a local constexpr.
+    static constexpr size_t columns = 300;
+    const auto prefix = [](std::vector<uint8_t> head, size_t set_bits) {
+        std::vector<uint8_t> bytes = std::move(head);
+        std::vector<uint8_t> bitmap((columns + 7) / 8, 0);
+        for (size_t bit = 0; bit < set_bits; bit++) {
+            bitmap[bit / 8] |= static_cast<uint8_t>(1U << (bit % 8));
+        }
+        bytes.insert(bytes.end(), bitmap.begin(), bitmap.end());
+        bytes.push_back(0x00);
+        return bytes;
+    };
+    const auto ambiguous = prefix({0x15, 0x02, 0x01, 0x01}, 257);
+    ExpectError(ProtocolErrorKind::MALFORMED,
+                [&] { (void)DecodeRowContinuationPrefix(ambiguous.data(), ambiguous.size(), columns); });
+    // 256 changed columns: the little-endian reading counts 257 bits for 258, so only UB2 holds.
+    const auto wide = prefix({0x15, 0x02, 0x01, 0x00}, 256);
+    const auto decoded = DecodeRowContinuationPrefix(wide.data(), wide.size(), columns);
+    CHECK(decoded.present_columns.size() == 256 && decoded.bytes_consumed == 4 + (columns + 7) / 8);
+    // Below 256 columns a two-byte UB2 is not shortest form, so the classic reading stands.
+    const std::vector<uint8_t> classic {0x15, 0x02, 0x00, 0x06, 0x00};
+    CHECK(DecodeRowContinuationPrefix(classic.data(), classic.size(), 3).present_columns ==
+          std::vector<size_t>({1, 2}));
 }
 
 // GET_LENGTH answers with the return parameter, the echoed locator and the
@@ -5525,12 +5769,22 @@ struct FakeClock {
     std::chrono::milliseconds slept {0};
     std::function<void()> on_sleep;
     std::function<uint64_t()> random;
+    // A resolver runs on its own thread and may move the clock (TSan).
+    std::mutex lock;
+
+    void Advance(std::chrono::nanoseconds duration) {
+        std::lock_guard<std::mutex> guard(lock);
+        now += std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration);
+    }
 
     OracleConnectEnvironment Environment() {
         OracleConnectEnvironment environment;
-        environment.now = [this] { return now; };
+        environment.now = [this] {
+            std::lock_guard<std::mutex> guard(lock);
+            return now;
+        };
         environment.sleep = [this](std::chrono::milliseconds duration) {
-            now += duration;
+            Advance(duration);
             slept += duration;
             if (on_sleep) {
                 on_sleep();
@@ -6301,7 +6555,7 @@ static void TestBudgetHoldsThroughTheListenerExchange() {
         network.Answer("scan", 1521, AcceptPacketBytes(false));
         ScopedOracleTransportFactory installed(network.Factory());
         ScopedOracleHostResolver resolver([&](const std::string &host, uint16_t) {
-            clock.now += std::chrono::seconds(5);
+            clock.Advance(std::chrono::seconds(5));
             return std::vector<std::string> {host};
         });
         ExpectConnectFailure(ConnectFailure::BUDGET_EXHAUSTED, [&] { (void)TnsClientConnection::Connect(config); });
@@ -6917,6 +7171,12 @@ static void TestSessionPool() {
     {
         auto lease = pool.Acquire();
         lease.Poison();
+    }
+    CHECK(first->closes == 1 && pool.IdleCount() == 0 && pool.LiveCount() == 0);
+    {
+        // A cancel the server has not answered yet would break the next call: not kept.
+        auto lease = pool.Acquire();
+        first->cancel_pending = true;
     }
     CHECK(first->closes == 1 && pool.IdleCount() == 0 && pool.LiveCount() == 0);
 
@@ -7815,10 +8075,16 @@ static void TestTransactionPoolClosesWhatIsNotClean() {
     CHECK(fixture.opened[0]->closed);
 
     auto shared = pool->Acquire(nullptr);
-    const auto borrower = shared;
-    (void)borrower;
+    auto borrower = shared;
     CHECK(!pool->Release(std::move(shared)));
-    CHECK(fixture.opened[1]->closed);
+    // Not pooled, and not closed under the borrower either: its own last
+    // reference closes it (NativeOracleSession's destructor does).
+    CHECK(!fixture.opened[1]->closed && pool->Counters().idle == 0);
+    auto discarded = borrower;
+    pool->Discard(std::move(discarded));
+    CHECK(!fixture.opened[1]->closed);
+    borrower->Close();
+    borrower.reset();
 
     auto unbindable = pool->Acquire(nullptr);
     fixture.opened.back()->bindable = false;
@@ -9415,8 +9681,10 @@ public:
         if (fail_free) {
             throw ProtocolError(ProtocolErrorKind::INVALID_STATE, "scripted free failure");
         }
+        largest_free = (std::max)(largest_free, locators.size());
         freed.insert(freed.end(), locators.begin(), locators.end());
     }
+    size_t largest_free = 0;
 
     struct WriteCall {
         uint8_t owner;
@@ -9533,6 +9801,20 @@ static void TestTemporaryLobScope() {
         std::vector<OracleBind> again {LobContentBind(113, std::vector<uint8_t>(big, 1))};
         third.Convert(again);
         third.ReleaseQuietly();
+    }
+    {
+        // More locators than one release request carries go out in several.
+        for (const size_t count : {size_t(4095), size_t(4096), size_t(4097), size_t(5120)}) {
+            std::vector<std::vector<OracleBind>> rows {{LobContentBind(113, std::vector<uint8_t>(big, 1))}};
+            for (size_t row = 1; row < count; row++) {
+                rows.push_back({LobContentBind(113, std::vector<uint8_t>(1, 2))});
+            }
+            ScriptedLobWriter writer;
+            TemporaryLobScope scope(writer);
+            scope.ConvertRows(rows);
+            scope.Release();
+            CHECK(writer.freed.size() == count && writer.largest_free <= TTC_MAX_FREE_TEMP_LOBS);
+        }
     }
     {
         // Text that is not UTF-8 is refused rather than written.
@@ -9864,6 +10146,15 @@ static void TestVectorBindsMatchPython() {
     OracleVector outside = sparse;
     outside.indices = {1, 5};
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { EncodeOracleVector(outside); });
+    // Oracle has no VECTOR of zero dimensions, written or read.
+    OracleVector empty = dense;
+    empty.dimensions = 0;
+    empty.float32.clear();
+    empty.float64.clear();
+    ExpectError(ProtocolErrorKind::MALFORMED, [&] { EncodeOracleVector(empty); });
+    auto zero_image = EncodeOracleVector(dense);
+    zero_image[5] = zero_image[6] = zero_image[7] = zero_image[8] = 0;
+    ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)DecodeOracleVector(zero_image); });
 
     // What it writes it reads back.
     for (const auto *original : {&dense, &int8_vector, &sparse, &binary, &f64_two}) {
@@ -9972,6 +10263,9 @@ int main() {
     TestZeroWidthColumnsCarryNoRowBytes();
     TestLobRowDataCarriesALocator();
     TestLobLocatorsSurviveARowContinuation();
+    TestWideContinuationAmbiguousCount();
+    TestIoDeadlineExpiryIsCounted();
+    TestCancelDuringAFetchResponse();
     TestLobGetLengthResponse();
     TestLobReadResponseIsUtf16ForAClob();
     TestLobReadResponseIsRawForABlob();

@@ -1014,7 +1014,9 @@ For DDL beyond the supported attached-table operations, use
 Explicit DEFAULT in an attached INSERT or upsert is currently refused before writing,
 including mixed VALUES rows. Omit the column to apply its Oracle default, or use
 oracle_execute with Oracle INSERT SQL. Explicit NULL remains NULL. Attached
-MERGE/upsert retains Oracle defaults for omitted INSERT columns.
+MERGE/upsert retains Oracle defaults for omitted INSERT columns. The check runs in
+the optimizer, so with `PRAGMA disable_optimizer` an attached INSERT or UPDATE is
+refused.
 
 ### Raw SQL in the attached transaction
 

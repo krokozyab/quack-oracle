@@ -136,24 +136,36 @@ SnapshotInfo CreateSnapshot(ClientContext &context, const std::string &catalog, 
     if (qualified_name.empty()) {
         throw InvalidInputException("oracle_snapshot needs a table name");
     }
-    const auto scn = OracleCurrentScn(context, catalog);
+    // The attached name as DuckDB holds it: the scan looks the pinned SCN up by
+    // that name, so a differently cased one would pin nothing and read live.
+    const auto canonical = ResolveOracleWriteTarget(context, catalog).catalog_name;
+    const auto scn = OracleCurrentScn(context, canonical);
     SnapshotInfo info;
-    info.catalog = catalog;
+    info.catalog = canonical;
     info.name = display_name;
     info.scn = scn;
     info.source = source;
     info.taken_at = Timestamp::ToString(Timestamp::GetCurrentTimestamp());
     Connection connection(*context.db);
-    OraclePinSnapshot(*connection.context, catalog, scn);
-    Require(Run(connection, "CREATE OR REPLACE TABLE " + qualified_name + " AS " + source),
-            "oracle_snapshot could not build " + display_name);
-    auto counted = Run(connection, "SELECT count(*) FROM " + qualified_name);
-    if (counted.HasError() || counted.RowCount() != 1) {
-        throw IOException("oracle_snapshot could not count %s", display_name);
+    OraclePinSnapshot(*connection.context, canonical, scn);
+    // One transaction, so a failure after the build keeps the previous snapshot
+    // instead of leaving a new table without the comment that describes it.
+    Require(Run(connection, "BEGIN"), "oracle_snapshot could not start a transaction");
+    try {
+        Require(Run(connection, "CREATE OR REPLACE TABLE " + qualified_name + " AS " + source),
+                "oracle_snapshot could not build " + display_name);
+        auto counted = Run(connection, "SELECT count(*) FROM " + qualified_name);
+        if (counted.HasError() || counted.RowCount() != 1) {
+            throw IOException("oracle_snapshot could not count %s", display_name);
+        }
+        info.rows = counted.GetValue(0, 0).GetValue<int64_t>();
+        Require(Run(connection, "COMMENT ON TABLE " + qualified_name + " IS " + Literal(Comment(info))),
+                "oracle_snapshot could not record where " + display_name + " came from");
+        Require(Run(connection, "COMMIT"), "oracle_snapshot could not commit " + display_name);
+    } catch (...) {
+        (void)Run(connection, "ROLLBACK");
+        throw;
     }
-    info.rows = counted.GetValue(0, 0).GetValue<int64_t>();
-    Require(Run(connection, "COMMENT ON TABLE " + qualified_name + " IS " + Literal(Comment(info))),
-            "oracle_snapshot could not record where " + display_name + " came from");
     return info;
 }
 

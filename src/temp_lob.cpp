@@ -1,6 +1,7 @@
 #include "oracle_scanner/temp_lob.hpp"
 
 #include "oracle_scanner/protocol_error.hpp"
+#include "oracle_scanner/ttc_lob.hpp"
 
 #include <algorithm>
 #include <string>
@@ -125,7 +126,12 @@ void TemporaryLobScope::Release() {
     }
     auto pending = std::move(locators);
     locators.clear();
-    writer.Free(pending);
+    // One request carries at most TTC_MAX_FREE_TEMP_LOBS; a batch can hold more.
+    for (size_t begin = 0; begin < pending.size(); begin += TTC_MAX_FREE_TEMP_LOBS) {
+        const auto end = (std::min)(pending.size(), begin + TTC_MAX_FREE_TEMP_LOBS);
+        writer.Free(std::vector<std::vector<uint8_t>>(pending.begin() + static_cast<std::ptrdiff_t>(begin),
+                                                      pending.begin() + static_cast<std::ptrdiff_t>(end)));
+    }
 }
 
 void TemporaryLobScope::ReleaseQuietly() noexcept {

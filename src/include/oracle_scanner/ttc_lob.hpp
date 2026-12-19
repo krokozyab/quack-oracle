@@ -55,6 +55,9 @@ struct TtcLobResponse {
 // A temporary LOB: BLOB, CLOB in the database character set, or NCLOB.
 enum class TtcTempLobKind { BLOB, CLOB, NCLOB };
 
+//! The most locators one FREE_TEMP request carries.
+constexpr size_t TTC_MAX_FREE_TEMP_LOBS = 4096;
+
 // Creates a temporary LOB that lasts until the session ends. The reply carries
 // the locator to write to and to bind. Shapes recorded from python-oracledb
 // Thin 4.0.1 (see PROVENANCE.md).

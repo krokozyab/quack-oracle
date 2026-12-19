@@ -86,7 +86,7 @@ constexpr auto ORACLE_CANCEL_GRACE = std::chrono::seconds(2);
 class OracleCallerInterruptScope {
 public:
     explicit OracleCallerInterruptScope(ClientContext &context_p, std::function<void()> cancel_p = nullptr)
-        : context(context_p), source(OracleIoDeadlineFor(context)), previous(source->Get()),
+        : context(context_p), source(OracleIoDeadlineFor(context)),
           cancel(std::move(cancel_p)) {
         Check();
         watcher = std::thread([this] {
@@ -108,9 +108,7 @@ public:
                     if (sent && wake.wait_for(guard, ORACLE_CANCEL_GRACE, [this] { return stop; })) {
                         return;
                     }
-                    const auto now = std::chrono::steady_clock::now();
-                    const auto current = source->Get();
-                    source->Set(current ? (std::min)(*current, now) : now);
+                    source->Expire();
                     signalled = true;
                     return;
                 }
@@ -120,7 +118,7 @@ public:
     }
     ~OracleCallerInterruptScope() {
         Stop();
-        if (signalled) { source->Set(previous); }
+        if (signalled) { source->Release(); }
     }
     void Stop() {
         { std::lock_guard<std::mutex> guard(lock); stop = true; }
@@ -137,7 +135,6 @@ public:
 private:
     ClientContext &context;
     std::shared_ptr<oracle_scanner::OracleIoDeadline> source;
-    oracle_scanner::OracleIoDeadline::Deadline previous;
     std::function<void()> cancel;
     std::mutex lock;
     std::condition_variable wake;
@@ -801,12 +798,20 @@ VectorSearchTarget VectorSearchTable(const Value &value) {
     if (text.empty()) {
         throw BinderException("oracle_vector_search table cannot be empty");
     }
-    const auto dot = text.find('.');
-    if (dot != std::string::npos && text.front() != '"') {
-        return {StringUtil::Upper(text.substr(0, dot)),
-                VectorSearchIdentifier(Value(text.substr(dot + 1)), "table")};
+    // Quotes per part, as Oracle reads a name: "Hr".DOCS is owner Hr, table DOCS.
+    std::vector<std::string> parts;
+    try {
+        parts = oracle_scanner::SplitOracleCallableName(text);
+    } catch (const std::exception &) {
+        throw BinderException("oracle_vector_search table must be TABLE or OWNER.TABLE, not '%s'", text);
     }
-    return {std::string(), VectorSearchIdentifier(value, "table")};
+    if (parts.size() == 1) {
+        return {std::string(), parts[0]};
+    }
+    if (parts.size() == 2) {
+        return {parts[0], parts[1]};
+    }
+    throw BinderException("oracle_vector_search table must be TABLE or OWNER.TABLE, not '%s'", text);
 }
 
 std::string SqlLiteral(const std::string &text) {
@@ -1164,6 +1169,8 @@ void OracleStatusFunction(ClientContext &, TableFunctionInput &input, DataChunk 
 }
 
 unique_ptr<GlobalTableFunctionState> OracleExecuteInit(ClientContext &context, TableFunctionInitInput &input) {
+    // Recheck at execution: a prepared plan can run inside a later transaction.
+    RequireAutoCommit(context, "oracle_execute");
     const auto &bind = input.bind_data->Cast<OracleExecuteBindData>();
     try {
         auto session = OpenOracleSession(bind.config, bind.password);
@@ -1250,6 +1257,7 @@ unique_ptr<FunctionData> OracleExecuteManyBind(ClientContext &context, TableFunc
 }
 
 unique_ptr<GlobalTableFunctionState> OracleExecuteManyInit(ClientContext &context, TableFunctionInitInput &input) {
+    RequireAutoCommit(context, "oracle_execute_many");
     const auto &bind = input.bind_data->Cast<OracleExecuteManyBindData>();
     std::unique_ptr<OracleSession> session;
     try {
@@ -1890,8 +1898,6 @@ unique_ptr<GlobalTableFunctionState> OracleCallAutoInit(ClientContext &context, 
         if (!result.implicit_cursors.empty()) {
             throw BinderException("oracle_call_auto does not combine explicit and implicit cursor results");
         }
-        // A call that succeeded is kept, as oracle_execute and oracle_plsql keep theirs.
-        session->Commit();
         std::vector<OracleCallNamedRow> rows;
         std::vector<std::unique_ptr<oracle_scanner::OracleCursor>> owned;
         std::vector<idx_t> cursor_rows;
@@ -1948,6 +1954,8 @@ unique_ptr<GlobalTableFunctionState> OracleCallAutoInit(ClientContext &context, 
         if (scalar_index != result.outputs.size() || cursor_index != result.explicit_cursors.size()) {
             throw BinderException("oracle_call_auto received unexpected Oracle output values");
         }
+        // Kept, as oracle_execute keeps its work, once the reply has the shape the call declared.
+        session->Commit();
         if (!owned.empty()) {
             const auto handles = CallRegistryFor(context).Register(std::move(owned));
             for (idx_t index = 0; index < handles.size(); index++) {
@@ -2538,8 +2546,6 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedInit(ClientContext &context,
         if (!result.implicit_cursors.empty()) {
             throw BinderException("oracle_call_named does not combine explicit and implicit cursor results");
         }
-        // A call that succeeded is kept, as oracle_execute and oracle_plsql keep theirs.
-        session->Commit();
         std::vector<OracleCallNamedRow> rows;
         std::vector<std::unique_ptr<oracle_scanner::OracleCursor>> owned;
         std::vector<idx_t> cursor_rows;
@@ -2571,6 +2577,8 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedInit(ClientContext &context,
         if (scalar_index != result.outputs.size() || cursor_index != result.explicit_cursors.size()) {
             throw BinderException("oracle_call_named received unexpected Oracle output values");
         }
+        // Kept, as oracle_execute keeps its work, once the reply has the shape the call declared.
+        session->Commit();
         if (!owned.empty()) {
             const auto handles = CallRegistryFor(context).Register(std::move(owned));
             for (idx_t index = 0; index < handles.size(); index++) {
@@ -2659,8 +2667,6 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedFunctionInit(ClientContext &
         if (!result.implicit_cursors.empty()) {
             throw BinderException("oracle_call_named_function does not combine explicit and implicit cursor results");
         }
-        // A call that succeeded is kept, as oracle_execute and oracle_plsql keep theirs.
-        session->Commit();
         const auto returns_cursor = bind.return_bind.oracle_type == oracle_scanner::ORACLE_WIRE_TYPE_CURSOR;
         if (!returns_cursor &&
             (result.outputs.empty() || result.outputs[0].oracle_type != bind.return_bind.oracle_type)) {
@@ -2712,6 +2718,8 @@ unique_ptr<GlobalTableFunctionState> OracleCallNamedFunctionInit(ClientContext &
         if (scalar_index != result.outputs.size() || cursor_index != result.explicit_cursors.size()) {
             throw BinderException("oracle_call_named_function received unexpected Oracle output values");
         }
+        // Kept, as oracle_execute keeps its work, once the reply has the shape the call declared.
+        session->Commit();
         if (!owned.empty()) {
             const auto handles = CallRegistryFor(context).Register(std::move(owned));
             for (idx_t index = 0; index < handles.size(); index++) {
@@ -2782,6 +2790,16 @@ unique_ptr<GlobalTableFunctionState> OracleCursorInit(ClientContext &, TableFunc
 
 } // namespace
 
+std::unique_ptr<OracleCursor> OpenOracleCursorInterruptibly(ClientContext &context, OracleSession &session,
+                                                            const std::function<std::unique_ptr<OracleCursor>()> &open) {
+    try {
+        return InterruptibleOracleCall(context, session, open);
+    } catch (...) {
+        ThrowIfInterrupted(context);
+        throw;
+    }
+}
+
 // DuckDB hands a scan a system sample only when the scan has said it takes one
 // and there are no filters (a sample is taken before a filter, not after). A
 // percentage maps to the same percentage of Oracle's rows, or of its blocks for
@@ -2808,9 +2826,10 @@ std::string OracleSampleClause(optional_ptr<SampleOptions> options, const std::o
 	if (percent >= 100.0) {
 		return std::string();
 	}
-	percent = MaxValue<double>(percent, 0.000001);
-	char text[64];
-	std::snprintf(text, sizeof(text), "%.6f", percent);
+	// Oracle takes .000001 <= percent < 100; just under 100 must not round up to 100 at six places.
+	percent = MinValue<double>(MaxValue<double>(percent, 0.000001), 99.999999);
+	// DuckDB's formatter, not snprintf, which writes the C locale's decimal point into SQL.
+	const auto text = StringUtil::Format("%.6f", percent);
 	// Sampling by block starts to pay, and its lumpiness to average out, in the
 	// tens of millions of rows.
 	constexpr uint64_t BLOCK_SAMPLING_ROWS = 20000000;
@@ -3716,8 +3735,14 @@ unique_ptr<GlobalTableFunctionState> OracleQueryInit(ClientContext &context, Tab
         }
     }
     const auto io_after_open = session ? session->IoStats() : OracleIoStats();
+    // On the write transaction's own session the scan must poison that
+    // transaction on failure, obey its interrupt and not prefetch beside it.
+    const bool on_transaction_session = session.borrowed != nullptr;
     auto state = make_uniq<OracleQueryGlobalState>(std::move(session), std::move(cursor), std::move(columns),
                                                    std::move(types), std::move(input.column_ids), chunk_columns);
+    if (on_transaction_session) {
+        state->catalog_name = bind.catalog_name;
+    }
     state->local_filter = std::move(local_filter);
     state->deferred = std::move(deferred);
     state->fetch_rows = state->deferred ? STANDARD_VECTOR_SIZE : OracleScanFetchRows(context, bind, state->columns);
@@ -3903,6 +3928,9 @@ void FillDeferredColumns(OracleQueryGlobalState &state, DataChunk &output, const
                                   static_cast<uint64_t>(plan.heavy_columns.size() + 1));
             }
             for (size_t heavy = 0; heavy < plan.heavy_columns.size(); heavy++) {
+                // The same check the scan's own describe passed: the table may
+                // have changed between the scan's open and this read.
+                RequireDescribedAsInDictionary(plan.source, plan.heavy_columns[heavy], described[heavy + 1]);
                 OverlayDictionaryColumn(described[heavy + 1], plan.heavy_columns[heavy]);
             }
             for (;;) {

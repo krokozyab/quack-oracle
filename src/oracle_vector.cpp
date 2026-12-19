@@ -146,6 +146,10 @@ OracleVector DecodeOracleVector(const uint8_t *data, size_t size) {
     if (result.dimensions > ORACLE_VECTOR_MAXIMUM_DIMENSIONS) {
         Fail(ProtocolErrorKind::LIMIT_EXCEEDED, "declares more dimensions than a VECTOR can have");
     }
+    if (result.dimensions == 0) {
+        // Oracle has no VECTOR of zero dimensions (VECTOR(0) is refused).
+        Fail(ProtocolErrorKind::MALFORMED, "declares no dimensions");
+    }
     if (result.format == ORACLE_VECTOR_BINARY && result.dimensions % 8 != 0) {
         Fail(ProtocolErrorKind::MALFORMED, "has a BINARY vector whose bit count is not a whole number of bytes");
     }
@@ -215,6 +219,9 @@ std::vector<uint8_t> EncodeOracleVector(const OracleVector &vector) {
         break;
     }
     const bool binary = vector.format == ORACLE_VECTOR_BINARY;
+    if (vector.dimensions == 0) {
+        Fail(ProtocolErrorKind::MALFORMED, "to be written has no dimensions; Oracle has no empty VECTOR");
+    }
     if (vector.dimensions > ORACLE_VECTOR_MAXIMUM_DIMENSIONS ||
         (vector.sparse && (binary || vector.indices.size() != count || count > 65535 || count > vector.dimensions)) ||
         (!vector.sparse && (binary ? count * 8 != vector.dimensions : count != vector.dimensions))) {

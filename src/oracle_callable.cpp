@@ -208,7 +208,9 @@ OracleCallableBind EncodeOracleCallableArgument(const std::string &type_name,
         try {
             // Strict: an offset or zone name is refused, not dropped from the wall time.
             timestamp_t timestamp;
-            if (Timestamp::TryConvertTimestamp(text.c_str(), text.size(), timestamp, false, nullptr, true) !=
+            // The digits past the microsecond too: a TIMESTAMP argument holds nanoseconds.
+            int32_t nanoseconds = 0;
+            if (Timestamp::TryConvertTimestamp(text.c_str(), text.size(), timestamp, false, &nanoseconds, true) !=
                     TimestampCastResult::SUCCESS ||
                 !timestamp.IsFinite()) {
                 throw BinderException("infinite TIMESTAMP");
@@ -229,7 +231,7 @@ OracleCallableBind EncodeOracleCallableArgument(const std::string &type_name,
                     oracle_scanner::EncodeOracleTimestamp(
                         {year, static_cast<uint8_t>(month), static_cast<uint8_t>(day), static_cast<uint8_t>(hour),
                          static_cast<uint8_t>(minute), static_cast<uint8_t>(second),
-                         static_cast<uint32_t>(microseconds) * 1000U},
+                         static_cast<uint32_t>(microseconds) * 1000U + static_cast<uint32_t>(nanoseconds)},
                         false)};
         } catch (const std::exception &) {
             throw BinderException("%s TIMESTAMP %s must be a valid timezone-free YYYY-MM-DD HH:MM:SS[.ffffff] value",
@@ -258,9 +260,10 @@ OracleCallableBind EncodeOracleCallableArgument(const std::string &type_name,
         }
         const auto text = require_value(upper);
         try {
-            size_t parsed = 0;
-            const auto number = is_float ? static_cast<double>(std::stof(text, &parsed)) : std::stod(text, &parsed);
-            if (parsed != text.size() || !std::isfinite(number)) {
+            // DuckDB's cast reads a '.' whatever the C locale says, and refuses trailing text.
+            const auto number = Value(text).DefaultCastAs(is_float ? LogicalType::FLOAT : LogicalType::DOUBLE, true)
+                                    .GetValue<double>();
+            if (!std::isfinite(number)) {
                 throw BinderException("not a finite number");
             }
             return {oracle_type, maximum_bytes,
@@ -349,8 +352,12 @@ std::vector<oracle_scanner::OracleRowData> ReadMetadataRows(OracleSession &sessi
             }
             rows.push_back(row);
         }
-        if (batch.exhausted || rows.size() > 4096) {
+        if (batch.exhausted) {
             break;
+        }
+        if (rows.size() > 4096) {
+            // A partial signature would bind the wrong arguments; refuse instead.
+            throw IOException("%s returned more than 4096 rows", what);
         }
     }
     cursor->Close();
@@ -423,8 +430,10 @@ std::vector<OracleCallableSignature> ResolveOracleCallables(OracleSession &sessi
             {"1", 1, BindDirection::BIND_IN, std::vector<uint8_t>(components[0].begin(), components[0].end()), 0}};
         const auto synonym_rows = ReadMetadataRows(
             session,
+            // A synonym over a database link names a remote object; the local
+            // dictionary would answer for a different one of the same name.
             "SELECT table_owner, table_name FROM all_synonyms WHERE synonym_name = :1 AND owner IN (USER, 'PUBLIC') "
-            "AND table_owner IS NOT NULL ORDER BY DECODE(owner, USER, 0, 1)",
+            "AND table_owner IS NOT NULL AND db_link IS NULL ORDER BY DECODE(owner, USER, 0, 1)",
             synonym_binds, 2, reading);
         if (!synonym_rows.empty()) {
             const auto synonym_owner = TextOf(synonym_rows.front()[0]);
@@ -449,6 +458,27 @@ std::vector<OracleCallableSignature> ResolveOracleCallables(OracleSession &sessi
                     "owner = " + owner + " AND package_name = " + package + " AND object_name = " + object;
             }
             rows = ReadMetadataRows(session, CallableArgumentsQuery(retry_predicate), retry_binds, 9, reading);
+        }
+    }
+    if (rows.empty() && components.size() == 2) {
+        // OWNER.SYNONYM: a synonym in a named schema, for a procedure or function.
+        std::vector<OracleBind> owned_binds {
+            {"1", 1, BindDirection::BIND_IN, std::vector<uint8_t>(components[0].begin(), components[0].end()), 0},
+            {"2", 1, BindDirection::BIND_IN, std::vector<uint8_t>(components[1].begin(), components[1].end()), 0}};
+        const auto owned_rows = ReadMetadataRows(
+            session,
+            "SELECT table_owner, table_name FROM all_synonyms WHERE owner = :1 AND synonym_name = :2 "
+            "AND table_owner IS NOT NULL AND db_link IS NULL",
+            owned_binds, 2, reading);
+        if (!owned_rows.empty()) {
+            const auto target_owner = TextOf(owned_rows.front()[0]);
+            const auto target_object = TextOf(owned_rows.front()[1]);
+            std::vector<OracleBind> target_binds {
+                {"1", 1, BindDirection::BIND_IN, std::vector<uint8_t>(target_owner.begin(), target_owner.end()), 0},
+                {"2", 1, BindDirection::BIND_IN, std::vector<uint8_t>(target_object.begin(), target_object.end()), 0}};
+            rows = ReadMetadataRows(session,
+                                    CallableArgumentsQuery("owner = :1 AND package_name IS NULL AND object_name = :2"),
+                                    target_binds, 9, reading);
         }
     }
     if (rows.empty()) {

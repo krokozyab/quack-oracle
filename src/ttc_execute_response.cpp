@@ -12,6 +12,20 @@ namespace oracle_scanner {
 
 TtcExecuteResponse DecodeTtcExecuteResponse(const std::vector<uint8_t> &message, uint8_t ttc_field_version,
                                             uint8_t server_field_version, size_t maximum_rows, bool allow_reparse) {
+    // A report of session state the request's piggyback changed (module,
+    // action, client info) comes ahead of the reply; the re-execute, call and
+    // fetch decoders already skip it, and so does this one.
+    size_t leading = 0;
+    while (leading < message.size() && message[leading] == TTC_MESSAGE_SERVER_PIGGYBACK) {
+        leading += SkippedTtcServerPiggybackBytes(message.data() + leading, message.size() - leading);
+    }
+    if (leading != 0) {
+        auto result = DecodeTtcExecuteResponse(
+            std::vector<uint8_t>(message.begin() + static_cast<std::ptrdiff_t>(leading), message.end()),
+            ttc_field_version, server_field_version, maximum_rows, allow_reparse);
+        result.bytes_consumed += leading;
+        return result;
+    }
     TtcDescribeInfo describe;
     try {
         describe = DecodeTtcDescribeInfoPrefix(message, ttc_field_version);

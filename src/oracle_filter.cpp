@@ -253,6 +253,10 @@ std::string OracleLiteral(const Value &constant, const OracleColumn &column) {
         int64_t nanoseconds = 0;
         if (constant.type().id() == LogicalTypeId::TIMESTAMP_NS) {
             const auto value = TimestampNSValue::Get(constant).value;
+            // Checked before the unit change: infinity divided by 1000 is a real year.
+            if (!timestamp_t(value).IsFinite()) {
+                Refuse("an infinite timestamp");
+            }
             auto whole = value / 1000;
             auto remainder = value % 1000;
             if (remainder < 0) {

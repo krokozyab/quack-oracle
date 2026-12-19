@@ -245,6 +245,9 @@ struct FakeScript {
     bool honor_fetch_size = false;
     std::atomic<size_t> fetches {0};
     size_t blocked_statements = 0;
+    // With block_fetch_until_cancel: the cancelled fetch answers with its rows
+    // anyway, as when the response was already on its way.
+    bool cancelled_fetch_succeeds = false;
     // Cancelling the session ends its blocked statement with ORA-01013, the way
     // a server answers a break; false makes a server that never answers, so
     // only the deadline ends the statement.
@@ -516,6 +519,9 @@ private:
         while (std::chrono::steady_clock::now() < limit && !cancelled.exchange(false)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        if (script->cancelled_fetch_succeeds) {
+            return;
+        }
         throw oracle_scanner::ProtocolError(oracle_scanner::ProtocolErrorKind::INVALID_STATE,
                                             "ORA-01013: user requested cancel of current operation", 1013);
     }
@@ -549,6 +555,11 @@ public:
     ~FakeSession() override {
         std::lock_guard<std::mutex> guard(script->record_lock);
         script->sessions_destroyed++;
+        // As NativeOracleSession's destructor: a session nobody closed closes now.
+        if (!closed) {
+            closed = true;
+            script->session_closes++;
+        }
     }
 
     std::unique_ptr<OracleCursor> Query(const std::string &sql, const std::vector<OracleBind> &binds) override {
@@ -916,6 +927,79 @@ std::string ErrorOf(const std::string &sql, const std::shared_ptr<FakeScript> &s
     auto result = database.Query(sql);
     CHECK(result->HasError());
     return result->GetError();
+}
+
+// A table or view listed by the dictionary with no columns visible (one being
+// dropped, or one whose columns this user cannot see) is left out of the listing.
+// DuckDB treats a listed name it cannot create as fatal and invalidates the database.
+void TestObjectWithoutColumnsKeepsTheDatabase() {
+    std::vector<OracleColumn> text {Column("NAME", 1)};
+    auto script = std::make_shared<FakeScript>();
+    script->routes.push_back({"SELECT USER FROM DUAL", {{Column("USER", 1)}, {{Text("APP")}}}});
+    script->routes.push_back({"FROM user_tables", {text, {{Text("ITEMS")}}}});
+    script->routes.push_back({"FROM user_views", {text, {{Text("BROKEN")}}}});
+    script->routes.push_back(
+        {"FROM user_tab_columns",
+         {{Column("TABLE_NAME", 1), Column("COLUMN_NAME", 1), Column("DATA_TYPE", 1), Column("DATA_LENGTH", 2),
+           Column("DATA_PRECISION", 2), Column("DATA_SCALE", 2), Column("NULLABLE", 1)},
+          {{Text("ITEMS"), Text("ID"), Text("NUMBER"), Number("22"), Number("10"), Number("0"), Text("N")}}}});
+    script->routes.push_back({"FROM user_constraints", {{Column("TABLE_NAME", 1), Column("COLUMN_NAME", 1)}, {}}});
+    auto factory = InstallFake(script);
+    TestDatabase database;
+    database.Run("ATTACH 'ora' AS ora (TYPE oracle_scanner);");
+    auto listed = database.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = 'ora' ORDER BY 1;");
+    CHECK(!listed->HasError() && listed->RowCount() == 1 && listed->GetValue(0, 0).ToString() == "ITEMS");
+    CHECK(!database.Query("SELECT 1;")->HasError());
+    std::cout << "an object without columns is not listed and does not invalidate the database" << std::endl;
+}
+
+// Defects from the 2026-12 review that need no more than a scripted describe.
+void TestReviewedResultShapes() {
+    auto script = std::make_shared<FakeScript>();
+    // A, A_3, A: the third A's first suffix is taken, and naming it used to loop forever.
+    script->columns = {Column("A", 1), Column("A_3", 1), Column("A", 1)};
+    script->rows = {{Text("x"), Text("y"), Text("z")}};
+    auto factory = InstallFake(script);
+    TestDatabase database;
+    auto named = database.Query("SELECT * FROM oracle_query('ora', 'SELECT * FROM t')");
+    CHECK(!named->HasError() && named->GetNames().size() == 3 && named->GetNames()[2] == "A_4");
+    // A fraction in a NUMBER(6) column is refused, not truncated to 12.
+    script->columns = {Column("ID", 2, 6, 0)};
+    script->rows = {{Number("12.75")}};
+    CHECK(database.Query("SELECT * FROM oracle_query('ora', 'SELECT ID FROM t')")->HasError());
+    script->rows = {{Number("12")}};
+    auto whole = database.Query("SELECT * FROM oracle_query('ora', 'SELECT ID FROM t')");
+    CHECK(!whole->HasError() && whole->GetValue(0, 0) == duckdb::Value::BIGINT(12));
+    // TIMESTAMP(9) reads as TIMESTAMP_NS, which starts in 1677: a day before is refused, a day after kept.
+    {
+        auto nanos_column = Column("T", 180);
+        nanos_column.scale = 9;
+        script->columns = {nanos_column};
+        oracle_scanner::OracleDateTime early;
+        early.year = 1677;
+        early.month = 9;
+        early.day = 20;
+        early.nanosecond = 500000000;
+        oracle_scanner::OracleDateTime late = early;
+        late.day = 22;
+        script->rows = {{oracle_scanner::EncodeOracleTimestamp(early, false)}};
+        CHECK(database.Query("SELECT * FROM oracle_query('ora', 'SELECT T FROM t')")->HasError());
+        script->rows = {{oracle_scanner::EncodeOracleTimestamp(late, false)}};
+        auto kept = database.Query("SELECT * FROM oracle_query('ora', 'SELECT T FROM t')");
+        CHECK(!kept->HasError() && kept->GetValue(0, 0).ToString() == "1677-09-22 00:00:00.5");
+    }
+    // A BC TIMESTAMP WITH TIME ZONE prints its sign before the year, not inside the zero fill.
+    oracle_scanner::OracleDateTime bc;
+    bc.year = -44;
+    bc.month = 3;
+    bc.day = 15;
+    bc.hour = 12;
+    bc.has_offset = true;
+    script->columns = {Column("T", 181)};
+    script->rows = {{oracle_scanner::EncodeOracleTimestamp(bc, true)}};
+    auto bc_text = database.Query("SELECT * FROM oracle_query('ora', 'SELECT T FROM t')");
+    CHECK(!bc_text->HasError() && bc_text->GetValue(0, 0).ToString() == "-0044-03-15 12:00:00+00:00");
+    std::cout << "reviewed result shapes: name collisions end, fractional BIGINT refused" << std::endl;
 }
 
 // Oracle describe metadata drives the DuckDB column types, and the wire values
@@ -1738,6 +1822,18 @@ void TestFilterPushdownTranslatesOnlyTheProvenSubset() {
                                      duckdb::ExpressionType::COMPARE_EQUAL,
                                      duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t(1709618828123456789LL)))) ==
                "\"WHEN_TS\" = TO_TIMESTAMP('2024-03-05 06:07:08.123456789', 'YYYY-MM-DD HH24:MI:SS.FF9')");
+        // Infinity checked in nanoseconds: divided down first, it named the year 2262.
+        for (const auto infinite : {duckdb::timestamp_ns_t(duckdb::timestamp_t::infinity().value),
+                                    duckdb::timestamp_ns_t(duckdb::timestamp_t::ninfinity().value)}) {
+            bool infinity_refused = false;
+            try {
+                translate_time(1, duckdb::make_uniq<duckdb::LegacyConstantFilter>(duckdb::ExpressionType::COMPARE_EQUAL,
+                                                                                   duckdb::Value::TIMESTAMPNS(infinite)));
+            } catch (const std::exception &) {
+                infinity_refused = true;
+            }
+            CHECK(infinity_refused);
+        }
         // An Oracle DATE holds whole seconds, so no value in the column can
         // equal a sub-second constant and no boundary sits where it says.
         bool sub_second_refused = false;
@@ -1863,6 +1959,17 @@ void TestNamedCallRequestAndOutputs() {
                      "[{name: 'i', direction: 'in', type: 'number', value: '3'}])")
               ->HasError());
     CHECK(script->commits == 1);
+    // A reply that does not have the declared shape (here an extra cursor) fails
+    // before the commit, so the procedure's work goes with the session.
+    script->call_should_fail = false;
+    script->call_explicit_cursors = 1;
+    auto unexpected = database.Query("SELECT * FROM oracle_call_named('ora', 'app.compute', ["
+                                     "{name: 'i', direction: 'in', type: 'number', value: '3'},"
+                                     "{name: 'n', direction: 'out', type: 'number', value: NULL},"
+                                     "{name: 't', direction: 'out', type: 'varchar', value: NULL}])");
+    CHECK(unexpected->HasError() && unexpected->GetError().find("unexpected Oracle output") != std::string::npos);
+    CHECK(script->commits == 1);
+    script->call_explicit_cursors = 0;
 }
 
 // A REF CURSOR result becomes a connection-local handle that oracle_cursor
@@ -1999,6 +2106,31 @@ void TestWriteBindsFollowTheOracleColumnType() {
     // written back keeps every digit it started with.
     CHECK(bind_for(timestamp_column, duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t(1709618828123456789LL)))
                .value == oracle_scanner::EncodeOracleTimestamp(expected_timestamp, false));
+    // Text past 2262, the end of a nanosecond count, is still a date Oracle holds.
+    expected_timestamp.year = 9999;
+    expected_timestamp.month = 12;
+    expected_timestamp.day = 31;
+    CHECK(bind_for(timestamp_column, duckdb::Value("9999-12-31 06:07:08.123456789")).value ==
+          oracle_scanner::EncodeOracleTimestamp(expected_timestamp, false));
+    for (const auto *text : {"infinity", "-infinity"}) {
+        bool infinity_refused = false;
+        try {
+            (void)bind_for(timestamp_column, duckdb::Value(text));
+        } catch (const std::exception &) {
+            infinity_refused = true;
+        }
+        CHECK(infinity_refused);
+    }
+    for (const auto infinite : {duckdb::timestamp_ns_t(duckdb::timestamp_t::infinity().value),
+                                duckdb::timestamp_ns_t(duckdb::timestamp_t::ninfinity().value)}) {
+        bool infinity_refused = false;
+        try {
+            (void)bind_for(timestamp_column, duckdb::Value::TIMESTAMPNS(infinite));
+        } catch (const std::exception &) {
+            infinity_refused = true;
+        }
+        CHECK(infinity_refused);
+    }
 
     // A column this client cannot read is one it cannot reason about writing.
     auto national = Column("N_LABEL", 1);
@@ -2223,6 +2355,18 @@ void TestCallableSignatureResolution() {
     // The synonym lookup is the second query, and only because the first found
     // nothing.
     CHECK(empty_script->queries.size() == 2);
+    CHECK(empty_script->queries[1].find("db_link IS NULL") != std::string::npos);
+    // OWNER.NAME is also looked up as a synonym owned by OWNER, a local one only.
+    empty_script->queries.clear();
+    bool owned_missing = false;
+    try {
+        duckdb::ResolveOracleCallables(empty_session, "hr.mysyn");
+    } catch (const duckdb::BinderException &) {
+        owned_missing = true;
+    }
+    CHECK(owned_missing && empty_script->queries.size() == 3);
+    CHECK(empty_script->queries[2].find("WHERE owner = :1 AND synonym_name = :2") != std::string::npos &&
+          empty_script->queries[2].find("db_link IS NULL") != std::string::npos);
 
     std::cout << "callable signatures resolve from the dictionary" << std::endl;
 }
@@ -3198,6 +3342,12 @@ void TestHeavyColumnsAreReadAfterTheFilter() {
         heavy = heavy || query.find("WHERE ROWID IN (CHARTOROWID('AAAROW1'))") != std::string::npos;
     }
     CHECK(light && heavy);
+    // A column whose type changed between the scan's open and its deferred read
+    // is refused, not decoded under the type it used to have.
+    script->routes[3].second.columns[1] = Column("BODY", 1);
+    auto changed = database.Query("SELECT ID, BODY FROM ora.main.DOCS WHERE LABEL LIKE 'sec%';");
+    CHECK(changed->HasError() && changed->GetError().find("wire type changed") != std::string::npos);
+    script->routes[3].second.columns[1] = Column("BODY", 112);
     // A filter that reads the column is applied to the whole row, which is read at once.
     script->queries.clear();
     CHECK(!database.Query("SELECT ID FROM ora.main.DOCS WHERE LABEL LIKE 'sec%' AND BODY LIKE 'x%';")->HasError());
@@ -3406,6 +3556,16 @@ void TestMultipleOracleSchemasShareTransactionsAndIsolateMetadata() {
     database.Run("PREPARE main_read AS SELECT * FROM o.main.RV_T;");
     database.Run("ALTER TABLE o.APP.RV_T ADD COLUMN X INTEGER DEFAULT 7;");
     CHECK(database.Query("EXECUTE main_read;")->ColumnCount()==3);
+    // ALTER TABLE IF EXISTS on a missing table is a no-op; without IF EXISTS it is an error.
+    {
+        auto missing_if_exists = database.Query("ALTER TABLE IF EXISTS o.HR.RV_MISSING ADD COLUMN X INTEGER;");
+        if (missing_if_exists->HasError()) { std::cerr << "alter if exists: " << missing_if_exists->GetError() << "\n"; }
+        CHECK(!missing_if_exists->HasError());
+        CHECK(database.Query("ALTER TABLE o.HR.RV_MISSING ADD COLUMN X INTEGER;")->HasError());
+    }
+    // A generated column is refused before any DDL, not dropped from it.
+    CHECK(database.Query("CREATE TABLE o.HR.RV_GEN(A INTEGER, B INTEGER GENERATED ALWAYS AS (A + 1));")->HasError());
+    CHECK(!models["HR"].count("RV_GEN"));
     database.Run("BEGIN;");
     database.Run("CREATE TABLE o.HR.RV_NEW(ID INTEGER);");
     database.Run("CREATE TABLE o.SALES.RV_NEW(ID INTEGER);");
@@ -3785,6 +3945,10 @@ void TestVectorSearchArguments() {
     CHECK(!quoted->HasError());
     CHECK(script->queries.back().find("FROM \"SALES\".\"MixedCase\" t") != std::string::npos);
     CHECK(script->queries.back().find("t.\"E\"\"MB\"") != std::string::npos);
+    // A quoted owner keeps its case and splits from the table; it was read as one name.
+    CHECK(!database.Query("SELECT * FROM oracle_vector_search('ora', '\"Hr\".docs', 'emb', [1.0]::FLOAT[1])")->HasError());
+    CHECK(script->queries.back().find("FROM \"Hr\".\"DOCS\" t") != std::string::npos);
+    CHECK(error_of("'a.b.c', 'E', [1.0]").find("TABLE or OWNER.TABLE") != std::string::npos);
     std::cout << "oracle_vector_search refuses what it cannot put in a statement safely" << std::endl;
 }
 
@@ -5324,6 +5488,9 @@ void TestCallableArgumentsOfTheNewTypes() {
     // A plain TIMESTAMP is wall time: an offset or zone in the text is refused,
     // not dropped from it.
     CHECK(encode("timestamp", "2024-03-01 10:00:00").value);
+    // Every digit of the fraction reaches Oracle, not just the first six.
+    CHECK(oracle_scanner::DecodeOracleTimestamp(*encode("timestamp", "2024-03-01 10:00:00.123456789").value).nanosecond ==
+          123456789U);
     for (const auto *zoned : {"2024-03-01 10:00:00+05:00", "2024-03-01 10:00:00 America/New_York"}) {
         bool zone_refused = false;
         try {
@@ -5709,6 +5876,19 @@ void TestAttachedUpsertsUseOracleMerge() {
         CHECK(result->HasError() && result->GetError().find("explicit DEFAULT") != std::string::npos);
         CHECK(script->counted_executes.size() == writes);
     }
+    // With the optimizer off its pass never runs, so an INSERT or UPDATE is refused outright.
+    database.Run("PRAGMA disable_optimizer;");
+    for (const auto *sql : {"INSERT INTO ora.main.ITEMS VALUES (90,DEFAULT);",
+                            "INSERT INTO ora.main.ITEMS(ID,LABEL) VALUES (90,DEFAULT) RETURNING ID;",
+                            "UPDATE ora.main.ITEMS SET LABEL=DEFAULT WHERE ID=1;",
+                            "UPDATE ora.main.ITEMS SET ID=DEFAULT;"}) {
+        const auto writes = script->counted_executes.size();
+        const auto commits = script->commits;
+        auto result = database.Query(sql);
+        CHECK(result->HasError() && result->GetError().find("explicit DEFAULT") != std::string::npos);
+        CHECK(script->counted_executes.size() == writes && script->commits == commits);
+    }
+    database.Run("PRAGMA enable_optimizer;");
     database.Run("INSERT INTO ora.main.ITEMS(ID) VALUES (92);");
     CHECK(script->counted_executes.back().find("INSERT INTO \"ITEMS\" (\"ID\")") == 0);
     database.Run("INSERT INTO ora.main.ITEMS VALUES (93,NULL);");
@@ -5898,6 +6078,13 @@ void TestAttachedWritesAgainstAFakeSession() {
     database.Run("DELETE FROM ora.main.ITEMS;");
     CHECK(script->counted_executes.back() == "DELETE FROM \"ITEMS\" WHERE ROWID = CHARTOROWID(:1)");
     CHECK(script->batch_rows[0].size() == 1);
+    // With USING the ROWID is not the last column: the joined text used to be bound as the ROWID.
+    const std::vector<uint8_t> first_rowid {'A', 'A', 'A', 'R', 'O', 'W', '0'};
+    const std::vector<uint8_t> second_rowid {'A', 'A', 'A', 'R', 'O', 'W', '1'};
+    database.Run("DELETE FROM ora.main.ITEMS USING (VALUES (1, 'abc')) v(i, s) WHERE ID = v.i;");
+    CHECK(script->batch_rows.size() == 1 && script->batch_rows[0][0].value == first_rowid);
+    database.Run("UPDATE ora.main.ITEMS SET LABEL = v.s FROM (VALUES (2, 'zz')) v(i, s) WHERE ID = v.i;");
+    CHECK(script->batch_rows.size() == 1 && script->batch_rows[0][1].value == second_rowid);
 
     // DDL through the catalog is refused with the way to run it, and leaves the
     // database usable: ALTER used to reach DuckDB's base entry, whose internal
@@ -5996,6 +6183,12 @@ void TestAttachedWritesAgainstAFakeSession() {
     CHECK(!deleted_rowids->HasError() && deleted_rowids->RowCount()==2);
     CHECK(deleted_rowids->GetValue(0,0).ToString()=="AAAROW0");
     CHECK(deleted_rowids->GetValue(0,1).ToString()=="AAAROW1");
+    // RETURNING over DELETE ... USING addresses the joined row, not the joined text.
+    auto deleted_using = database.Query("DELETE FROM ora.main.ITEMS USING (VALUES (2, 'abc')) v(i, s) WHERE ID = v.i "
+                                        "RETURNING ID;");
+    CHECK(!deleted_using->HasError() && deleted_using->RowCount() == 1);
+    CHECK(!script->returning_binds.empty() && !script->returning_binds.back().empty() &&
+          script->returning_binds.back()[0].value == std::vector<uint8_t>({'A', 'A', 'A', 'R', 'O', 'W', '1'}));
     // A row that is gone by the time its statement runs is not reported.
     script->returning_values["rc"] = Number("0");
     auto gone = database.Query("DELETE FROM ora.main.ITEMS RETURNING ID;");
@@ -6017,6 +6210,20 @@ void TestAttachedWritesAgainstAFakeSession() {
     database.Run("COMMIT;");
     // One COMMIT for the whole transaction, not one per statement in it.
     CHECK(script->commits == commits_before + 1);
+    // A scan on that session which fails mid-fetch discards the session, so the
+    // next transaction does not get it back from the pool.
+    database.Run("BEGIN TRANSACTION;");
+    database.Run("INSERT INTO ora.main.ITEMS (ID) VALUES (12);");
+    script->fetch_failure = oracle_scanner::ProtocolErrorKind::TRUNCATED;
+    script->fetch_failure_message = "injected failed fetch";
+    CHECK(database.Query("SELECT ID FROM ora.main.ITEMS;")->HasError());
+    script->fetch_failure.reset();
+    database.Run("ROLLBACK;");
+    const auto opened_after_failure = script->sessions_opened;
+    database.Run("BEGIN TRANSACTION;");
+    database.Run("INSERT INTO ora.main.ITEMS (ID) VALUES (13);");
+    CHECK(script->sessions_opened == opened_after_failure + 1);
+    database.Run("ROLLBACK;");
 
     std::cout << "attached writes run against a fake session" << std::endl;
 }
@@ -6173,6 +6380,17 @@ void TestParallelScanShardsOneSnapshot() {
     for (size_t key = 1; key <= 100; key++) {
         CHECK(covered[key]);
     }
+    // A prepared scan reads a fresh SCN on every EXECUTE, not the one PREPARE saw.
+    const auto scn_reads = [&] {
+        return std::count_if(script->queries.begin(), script->queries.end(), [](const std::string &query) {
+            return query.find("get_system_change_number") != std::string::npos;
+        });
+    };
+    database.Run("PREPARE parallel_count AS SELECT count(*) FROM oracle_scan_parallel('ora', 'items', 'id', shards => 2);");
+    const auto prepared_reads = scn_reads();
+    database.Run("EXECUTE parallel_count;");
+    database.Run("EXECUTE parallel_count;");
+    CHECK(scn_reads() >= prepared_reads + 2);
 
     // A key that can be NULL is in no range at all, so those rows need a shard
     // of their own or the scan quietly returns fewer rows than the table has.
@@ -6519,6 +6737,17 @@ void TestSnapshotRefreshStaysInItsDatabase() {
           ambiguous->GetError().find("other.main.snap") != std::string::npos);
     CHECK(!database.Query("SELECT * FROM oracle_snapshot_refresh('other.main.snap')")->HasError());
     CHECK(!database.Query("SELECT * FROM oracle_snapshot_refresh('memory.main.snap')")->HasError());
+    // The catalog named in another case pins the same SCN it records; it used to read live.
+    const auto queries_before = script->queries.size();
+    auto cased = database.Query(
+        "SELECT * FROM oracle_snapshot('ORA', 'cased', 'SELECT * FROM ora.main.QUACK_DEMO_DEPARTMENTS');");
+    CHECK(!cased->HasError() && cased->GetValue(2, 0).ToString() == "4242");
+    bool cased_pinned = false;
+    for (auto index = queries_before; index < script->queries.size(); index++) {
+        cased_pinned = cased_pinned ||
+                       script->queries[index].find("FROM \"QUACK_DEMO_DEPARTMENTS\" AS OF SCN 4242") != std::string::npos;
+    }
+    CHECK(cased_pinned);
     std::cout << "a snapshot refresh rebuilds its own table and no other" << std::endl;
 }
 
@@ -7226,6 +7455,18 @@ void TestRawCatalogTransactionsPinReadsAndWrites() {
     database.Run("ROLLBACK;");
     database.Run("EXECUTE admin_plan;");
     CHECK(script->admin_executes.size() == 1);
+    // The same recheck for the standalone writers, which commit on their own.
+    database.Run("PREPARE execute_plan AS SELECT * FROM oracle_execute('ora', 'DELETE FROM items');");
+    database.Run("PREPARE many_plan AS SELECT * FROM oracle_execute_many('ora', 'DELETE FROM items WHERE id = :1', [[1]]);");
+    const auto prepared_sessions = script->sessions_opened;
+    const auto prepared_commits = script->commits;
+    database.Run("BEGIN;");
+    CHECK(database.Query("EXECUTE execute_plan;")->HasError());
+    database.Run("ROLLBACK;");
+    database.Run("BEGIN;");
+    CHECK(database.Query("EXECUTE many_plan;")->HasError());
+    database.Run("ROLLBACK;");
+    CHECK(script->sessions_opened == prepared_sessions && script->commits == prepared_commits);
 
     database.Run("PREPARE lake_read AS SELECT * FROM oracle_query_transaction('tx', 'SELECT 42 FROM dual');");
     database.Run("BEGIN;");
@@ -7658,6 +7899,17 @@ void TestSerialScanFetchesAhead() {
     CHECK(script->cancel_requests == cancels + 1);
     script->block_fetch_until_cancel.clear();
     CHECK(!database.Query("SELECT count(*) FROM " + scan)->HasError());
+    // A LIMIT met while the next fetch is out cancels it. Even when that fetch
+    // then answers normally, the session is not pooled with a cancel pending.
+    script->block_fetch_until_cancel = "SELECT id";
+    script->block_fetch_from = 2;
+    script->cancelled_fetch_succeeds = true;
+    CHECK(!database.Query("SELECT ID FROM " + scan + " LIMIT 3")->HasError());
+    script->block_fetch_until_cancel.clear();
+    script->cancelled_fetch_succeeds = false;
+    const auto opened_after_cancel = script->sessions_opened;
+    CHECK(!database.Query("SELECT ID FROM " + scan + " LIMIT 3")->HasError());
+    CHECK(script->sessions_opened == opened_after_cancel + 1);
     std::cout << "a serial scan fetches ahead and still stops on an interrupt" << std::endl;
 }
 
@@ -7678,6 +7930,38 @@ void TestInterruptWithoutCancelAnswer() {
         std::cerr << "no cancel answer: " << outcome.first << " after " << outcome.second.count() << " ms\n";
     }
     CHECK(abandoned);
+}
+
+// An attached catalog keeps the config of the connection that attached it. A
+// scan from another connection must still wait on its own connection's
+// deadline, or an interrupt there reaches nothing a server that does not answer
+// the cancel would honour, and the scan runs on to the read timeout.
+void TestInterruptReachesAScanFromAnotherConnection() {
+    std::vector<OracleColumn> text {Column("NAME", 1)};
+    auto script = std::make_shared<FakeScript>();
+    script->routes.push_back({"SELECT USER FROM DUAL", {{Column("USER", 1)}, {{Text("APP")}}}});
+    script->routes.push_back({"FROM user_tables", {text, {{Text("ITEMS")}}}});
+    script->routes.push_back({"FROM user_views", {text, {}}});
+    script->routes.push_back(
+        {"FROM user_tab_columns",
+         {{Column("TABLE_NAME", 1), Column("COLUMN_NAME", 1), Column("DATA_TYPE", 1), Column("DATA_LENGTH", 2),
+           Column("DATA_PRECISION", 2), Column("DATA_SCALE", 2), Column("NULLABLE", 1)},
+          {{Text("ITEMS"), Text("ID"), Text("NUMBER"), Number("22"), Number("10"), Number("0"), Text("N")}}}});
+    script->routes.push_back({"FROM user_constraints", {{Column("TABLE_NAME", 1), Column("COLUMN_NAME", 1)}, {}}});
+    script->tables["ITEMS"] = {{Column("ID", 2, 10, 0)}, {{Number("1")}}};
+    script->cancel_answers = false;
+    auto factory = InstallFake(script);
+    TestDatabase database;
+    database.Run("ATTACH 'ora' AS o (TYPE oracle_scanner);");
+    database.Run("SET oracle_session_pool_size = 0;");
+    script->block_until_deadline = "FROM \"ITEMS\"";
+    const auto outcome = InterruptAfterStart(database, "SELECT * FROM o.ITEMS;");
+    script->block_until_deadline.clear();
+    if (outcome.first.find("INTERRUPT") == std::string::npos || outcome.second >= std::chrono::seconds(4)) {
+        std::cerr << "scan from another connection: " << outcome.first << " after " << outcome.second.count()
+                  << " ms\n";
+    }
+    CHECK(outcome.first.find("INTERRUPT") != std::string::npos && outcome.second < std::chrono::seconds(4));
 }
 
 static size_t CountQueries(const FakeScript &script, const std::string &sql) {
@@ -7892,6 +8176,9 @@ void TestCompositeTransactionDml() {
 }
 
 int main() {
+    TestReviewedResultShapes();
+    TestObjectWithoutColumnsKeepsTheDatabase();
+    TestInterruptReachesAScanFromAnotherConnection();
     TestTypedTransactionQuery();
     TestCompositeTransactionDml();
     TestReadOnlyHiddenCatalogGuardsWrites();

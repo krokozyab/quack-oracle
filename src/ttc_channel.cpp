@@ -26,7 +26,7 @@ void TtcChannel::QueueCloseCursor(uint32_t cursor_id) {
 }
 
 void TtcChannel::QueueEndToEndAttributes(const TtcEndToEndAttributes &attributes) {
-    std::lock_guard<std::mutex> lock(outbound_mutex);
+    std::lock_guard<std::timed_mutex> lock(outbound_mutex);
     if (attributes.client_identifier) {
         pending_end_to_end.client_identifier = attributes.client_identifier;
     }
@@ -105,10 +105,17 @@ void TtcChannel::Cancel() {
         throw ProtocolError(ProtocolErrorKind::INVALID_STATE, "an Oracle cancellation is already in progress");
     }
     try {
-        std::lock_guard<std::mutex> lock(outbound_mutex);
         if (oob_breaks) {
+            // One urgent byte, sent beside the stream rather than in it: it needs
+            // no turn at the outbound lock, which a stuck write may hold.
             packets.SendUrgent(0x21);
         } else {
+            // In the stream, so it waits for a write in progress, but not for
+            // longer than a cancel is worth: the caller's deadline ends the rest.
+            std::unique_lock<std::timed_mutex> lock(outbound_mutex, std::chrono::milliseconds(500));
+            if (!lock.owns_lock()) {
+                throw ProtocolError(ProtocolErrorKind::INVALID_STATE, "Oracle cancellation could not reach the stream");
+            }
             packets.Send({TnsPacketType::MARKER, 0, {0x01, 0x00, 0x03}}); // INTERRUPT
         }
     } catch (...) {
@@ -135,7 +142,7 @@ void TtcChannel::Send(const std::vector<uint8_t> &request) {
         throw ProtocolError(ProtocolErrorKind::MALFORMED, "empty TTC messages are not valid");
     }
     const auto message = WithHeaderToken(request, wire_field_version);
-    std::lock_guard<std::mutex> lock(outbound_mutex);
+    std::lock_guard<std::timed_mutex> lock(outbound_mutex);
     // END_OF_RESPONSE marks Oracle's response boundary; a client request
     // carries no response flag. Setting it here leaves 19c waiting for a
     // valid request terminator after TTIPRO.
@@ -167,6 +174,17 @@ void TtcChannel::Send(const std::vector<uint8_t> &request) {
 std::vector<uint8_t> TtcChannel::Receive() {
     size_t reset_count = 0;
     size_t empty_fragment_count = 0;
+    // Set once a break and its reset have been exchanged: what the server
+    // sends next is a new message, the error ending the interrupted call
+    // (live 23ai, a cancel during a fetch: 24 DATA packets of the response,
+    // INTERRUPT, RESET both ways, then a TTIOER with ORA-01013).
+    bool after_break = false;
+    const auto abandon_partial_response = [&] {
+        // Fragments of the interrupted response are never completed; joined
+        // to the error behind them they read as more row data.
+        assembler.Reset();
+        after_break = true;
+    };
     while (true) {
         const auto packet = packets.Receive();
         if (packet.type == TnsPacketType::CONTROL) {
@@ -195,16 +213,18 @@ std::vector<uint8_t> TtcChannel::Receive() {
                 if (cancellation_requested.exchange(false)) {
                     // Python Thin's captured cancellation sequence is
                     // INTERRUPT -> server RESET -> client RESET -> TTIOER.
-                    std::lock_guard<std::mutex> lock(outbound_mutex);
+                    std::lock_guard<std::timed_mutex> lock(outbound_mutex);
                     packets.Send({TnsPacketType::MARKER, packet.flags, {0x01, 0x00, 0x02}});
+                    abandon_partial_response();
                 }
                 continue;
             }
             if ((packet.payload[2] != 1 && packet.payload[2] != 3) || ++reset_count > 2) {
                 throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle sent a repeated TNS break marker");
             }
-            std::lock_guard<std::mutex> lock(outbound_mutex);
+            std::lock_guard<std::timed_mutex> lock(outbound_mutex);
             packets.Send({TnsPacketType::MARKER, packet.flags, {0x01, 0x00, 0x02}});
+            abandon_partial_response();
             continue;
         }
         auto complete = assembler.Push(packet);
@@ -213,6 +233,11 @@ std::vector<uint8_t> TtcChannel::Receive() {
                 throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle sent an empty TTC message");
             }
             first_response_received = true;
+            if (after_break && IsTtcErrorMessage(*complete)) {
+                // Raised here, not returned: a caller joining fragments would
+                // append it to the interrupted response and wait for the rest.
+                ThrowTtcServerError(*complete);
+            }
             return std::move(*complete);
         }
         // A non-final DATA fragment containing only flags cannot complete a
@@ -231,7 +256,11 @@ std::vector<uint8_t> TtcChannel::Receive() {
         // continuation, so its TNS boundary completes this bootstrap message.
         if (packet.type == TnsPacketType::DATA && packet.payload.size() + TNS_PACKET_HEADER_SIZE < negotiated_sdu) {
             first_response_received = true;
-            return assembler.TakeBuffered();
+            auto buffered = assembler.TakeBuffered();
+            if (after_break && IsTtcErrorMessage(buffered)) {
+                ThrowTtcServerError(buffered);
+            }
+            return buffered;
         }
     }
 }

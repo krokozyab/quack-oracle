@@ -43,6 +43,7 @@ stages=(
     native_wide_row
     native_wide_row_continuation
     native_cancel
+    native_cancel_midstream
     native_session_binds
     native_session_numeric_bind
     native_session_close_first
@@ -56,6 +57,7 @@ if [ "${ORACLE_SCANNER_LIVE_PROTOCOL:-tcp}" = "tcps" ]; then
     is_tcps=1
     # Cancellation over TLS is deliberately unimplemented: the interrupt is an
     # out-of-band TCP byte and no capture shows what TCPS puts in its place.
+    stages=("${stages[@]/native_cancel_midstream/}")
     stages=("${stages[@]/native_cancel/}")
 fi
 if [ -n "${ORACLE_SCANNER_LIVE_UNTRUSTED_CA_FILE:-}" ] && [ "$is_tcps" = "1" ]; then
