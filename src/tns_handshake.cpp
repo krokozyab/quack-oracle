@@ -265,7 +265,14 @@ TnsConnectResult RunTnsConnect(TnsPacketStream &stream, const std::string &descr
         if (response.payload.size() < 28) {
             throw ProtocolError(ProtocolErrorKind::TRUNCATED, "Oracle ACCEPT packet is truncated");
         }
-        if (ReadUInt16(response.payload, 26) < 512) {
+        // From version 315 the negotiated SDU is a 32-bit field at offset 24
+        // (orawire accept.go); offset 26 is only its low half. Before that it is
+        // the 16-bit field at offset 4. This client asks for at most 65535, so
+        // a larger answer is not one it can have negotiated.
+        const auto version = ReadUInt16(response.payload, 0);
+        const uint32_t negotiated_sdu =
+            version >= 315 ? ReadUInt32(response.payload, 24) : ReadUInt16(response.payload, 4);
+        if (negotiated_sdu < 512 || negotiated_sdu > 0xFFFFU) {
             throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle ACCEPT selected an invalid SDU");
         }
         // flags2 is optional on older ACCEPT forms. Bit 0 is CHECK_OOB and
@@ -277,7 +284,7 @@ TnsConnectResult RunTnsConnect(TnsPacketStream &stream, const std::string &descr
         const auto flags2 = response.payload.size() >= 37 ? ReadUInt32(response.payload, 33) : 0U;
         const auto end_of_response =
             accept_version >= TNS_VERSION_MIN_END_OF_RESPONSE && (flags2 & TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE) != 0;
-        return {TnsConnectDisposition::ACCEPTED, ReadUInt16(response.payload, 26), check_oob,
+        return {TnsConnectDisposition::ACCEPTED, static_cast<uint16_t>(negotiated_sdu), check_oob,
                 accept_version,          end_of_response,                        {}};
     }
     case TnsPacketType::REDIRECT: {

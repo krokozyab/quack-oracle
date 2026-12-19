@@ -581,6 +581,8 @@ static void TestConnectPackets() {
 
 static void TestConnectHandshake() {
     std::vector<uint8_t> accept_payload(37);
+    accept_payload[0] = 0x01;
+    accept_payload[1] = 0x3e; // version 318: the SDU is the 32-bit field at 24
     accept_payload[26] = 0x20;
     accept_payload[27] = 0x00;
     accept_payload[36] = 1;
@@ -591,6 +593,16 @@ static void TestConnectHandshake() {
     TnsPacketStream accepted_packets(accepted, false);
     auto result = RunTnsConnect(accepted_packets, "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=X)))");
     CHECK(result.disposition == TnsConnectDisposition::ACCEPTED && result.negotiated_sdu == 8192 && result.check_oob);
+    {
+        // Offset 26 is only the low half of the 32-bit SDU at 24; a value past
+        // 65535 is not one this client asked for, and must not be read as 8192.
+        auto wide = accept_payload;
+        wide[25] = 0x01;
+        FragmentedStream wide_stream(EncodeTnsPacket(TnsPacketType::ACCEPT, 0, wide, false));
+        TnsPacketStream wide_packets(wide_stream, false);
+        ExpectError(ProtocolErrorKind::MALFORMED,
+                    [&] { (void)RunTnsConnect(wide_packets, "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=X)))"); });
+    }
     const auto first_packet_length = ReadUInt16(accepted.output, 0);
     CHECK(DecodeTnsPacket(std::vector<uint8_t>(accepted.output.begin(), accepted.output.begin() + first_packet_length), false).type ==
            TnsPacketType::CONNECT);

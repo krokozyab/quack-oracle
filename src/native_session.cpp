@@ -661,7 +661,8 @@ uint64_t NativeOracleSession::Execute(const std::string &sql, const std::vector<
 
 void NativeOracleSession::ExecuteAdmin(const std::string &sql) {
     ValidateOracleAdmin(sql);
-    (void)ExecuteStatement(sql, {}, OracleSqlKind::ADMIN);
+    // Under the same failure and cancellation bookkeeping as every other call.
+    RunNativeOperation(*lifetime, [&]() { return ExecuteStatement(sql, {}, OracleSqlKind::ADMIN); });
 }
 
 uint64_t NativeOracleSession::ExecuteStatement(const std::string &sql, const std::vector<OracleBind> &binds,
@@ -981,23 +982,17 @@ OracleCallResult NativeOracleSession::Call(const OracleCallRequest &request) {
 void NativeOracleSession::Commit() {
     RequireOpen();
     const auto call = channel->LockCall();
-    try {
-        (void)connection->Ttc().Commit(NextSequence(),connection->TtcServerFieldVersion());
-    } catch (...) {
-        lifetime->exchange_failed = true;
-        throw;
-    }
+    RunNativeOperation(*lifetime, [&]() {
+        return connection->Ttc().Commit(NextSequence(), connection->TtcServerFieldVersion());
+    });
 }
 
 void NativeOracleSession::Rollback() {
     RequireOpen();
     const auto call = channel->LockCall();
-    try {
-        (void)connection->Ttc().Rollback(NextSequence(),connection->TtcServerFieldVersion());
-    } catch (...) {
-        lifetime->exchange_failed = true;
-        throw;
-    }
+    RunNativeOperation(*lifetime, [&]() {
+        return connection->Ttc().Rollback(NextSequence(), connection->TtcServerFieldVersion());
+    });
 }
 
 OracleIoStats NativeOracleSession::IoStats() const {
