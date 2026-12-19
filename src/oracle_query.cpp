@@ -2811,7 +2811,8 @@ std::string OracleSampleClause(optional_ptr<SampleOptions> options, const std::o
 	if (percent >= 100.0) {
 		return std::string();
 	}
-	percent = MaxValue<double>(percent, 0.000001);
+	// Oracle takes .000001 <= percent < 100; just under 100 must not round up to 100 at six places.
+	percent = MinValue<double>(MaxValue<double>(percent, 0.000001), 99.999999);
 	// DuckDB's formatter, not snprintf, which writes the C locale's decimal point into SQL.
 	const auto text = StringUtil::Format("%.6f", percent);
 	// Sampling by block starts to pay, and its lumpiness to average out, in the

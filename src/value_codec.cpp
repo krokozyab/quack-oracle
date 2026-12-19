@@ -108,6 +108,10 @@ OracleDateTime DecodeOracleTimestampView(OracleByteView wire) {
         }
         auto hour = static_cast<int16_t>(wire[11] & ~uint8_t(0x40U)) - 20;
         auto minute = static_cast<int16_t>(wire[12]) - 60;
+        // Each part on its own: +01:-30 and +00:90 sum to valid offsets but are not ones.
+        if (minute <= -60 || minute >= 60 || (hour > 0 && minute < 0) || (hour < 0 && minute > 0)) {
+            throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle time-zone offset minutes are invalid");
+        }
         result.offset_minutes = static_cast<int16_t>(hour * 60 + minute);
         result.has_offset = true;
     }

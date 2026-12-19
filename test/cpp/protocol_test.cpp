@@ -2780,6 +2780,18 @@ static void TestValueCodecs() {
     auto timestamp = DecodeOracleTimestamp(EncodeOracleTimestamp(value, true));
     CHECK(timestamp.nanosecond == value.nanosecond);
     CHECK(timestamp.offset_minutes == value.offset_minutes);
+    value.offset_minutes = -330;
+    CHECK(DecodeOracleTimestamp(EncodeOracleTimestamp(value, true)).offset_minutes == -330);
+    value.offset_minutes = -30;
+    CHECK(DecodeOracleTimestamp(EncodeOracleTimestamp(value, true)).offset_minutes == -30);
+    value.offset_minutes = 240;
+    // +01:-30 and +00:+90 add up to real offsets, but are not encodings of one.
+    for (const auto &[hour_byte, minute_byte] : std::vector<std::pair<uint8_t, uint8_t>>{{21, 30}, {20, 150}, {19, 90}}) {
+        auto bytes = EncodeOracleTimestamp(value, true);
+        bytes[11] = hour_byte;
+        bytes[12] = minute_byte;
+        ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)DecodeOracleTimestamp(bytes); });
+    }
 
     // The decoded fields are UTC; the wall clock adds the offset back, across
     // a day, a month, a year and a leap day, in both directions.
