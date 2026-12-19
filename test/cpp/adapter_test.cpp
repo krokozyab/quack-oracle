@@ -6112,6 +6112,20 @@ void TestAttachedWritesAgainstAFakeSession() {
     database.Run("COMMIT;");
     // One COMMIT for the whole transaction, not one per statement in it.
     CHECK(script->commits == commits_before + 1);
+    // A scan on that session which fails mid-fetch discards the session, so the
+    // next transaction does not get it back from the pool.
+    database.Run("BEGIN TRANSACTION;");
+    database.Run("INSERT INTO ora.main.ITEMS (ID) VALUES (12);");
+    script->fetch_failure = oracle_scanner::ProtocolErrorKind::TRUNCATED;
+    script->fetch_failure_message = "injected failed fetch";
+    CHECK(database.Query("SELECT ID FROM ora.main.ITEMS;")->HasError());
+    script->fetch_failure.reset();
+    database.Run("ROLLBACK;");
+    const auto opened_after_failure = script->sessions_opened;
+    database.Run("BEGIN TRANSACTION;");
+    database.Run("INSERT INTO ora.main.ITEMS (ID) VALUES (13);");
+    CHECK(script->sessions_opened == opened_after_failure + 1);
+    database.Run("ROLLBACK;");
 
     std::cout << "attached writes run against a fake session" << std::endl;
 }

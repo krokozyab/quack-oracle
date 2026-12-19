@@ -3719,8 +3719,14 @@ unique_ptr<GlobalTableFunctionState> OracleQueryInit(ClientContext &context, Tab
         }
     }
     const auto io_after_open = session ? session->IoStats() : OracleIoStats();
+    // On the write transaction's own session the scan must poison that
+    // transaction on failure, obey its interrupt and not prefetch beside it.
+    const bool on_transaction_session = session.borrowed != nullptr;
     auto state = make_uniq<OracleQueryGlobalState>(std::move(session), std::move(cursor), std::move(columns),
                                                    std::move(types), std::move(input.column_ids), chunk_columns);
+    if (on_transaction_session) {
+        state->catalog_name = bind.catalog_name;
+    }
     state->local_filter = std::move(local_filter);
     state->deferred = std::move(deferred);
     state->fetch_rows = state->deferred ? STANDARD_VECTOR_SIZE : OracleScanFetchRows(context, bind, state->columns);
