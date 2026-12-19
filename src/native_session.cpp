@@ -1015,7 +1015,11 @@ OracleIoStats NativeOracleSession::IoStats() const {
 bool NativeOracleSession::ReadyForReuse() const {
     return connection && connection->State() == OracleConnectionState::AUTHENTICATED && lifetime->open &&
            !lifetime->exchange_failed && lifetime->fetch_cancellation.CanUseConnection() &&
-           statements.OpenCount() == lifetime->queries.Size() && deadline_binding;
+           statements.OpenCount() == lifetime->queries.Size() && deadline_binding && !CancellationPending();
+}
+
+bool NativeOracleSession::CancellationPending() const {
+    return connection && connection->Ttc().CancellationPending();
 }
 
 bool NativeOracleSession::BindIoDeadline(std::shared_ptr<OracleIoDeadline> source) {

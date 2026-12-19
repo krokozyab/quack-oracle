@@ -3115,6 +3115,10 @@ public:
     void SetStatementCacheEnabled(bool enabled) override {
         cache_settings.push_back(enabled);
     }
+    bool CancellationPending() const override {
+        return cancel_pending;
+    }
+    bool cancel_pending = false;
     std::vector<bool> cache_settings;
     std::unique_ptr<OracleCursor> Query(const std::string &, const std::vector<OracleBind> &) override {
         queries++;
@@ -5606,12 +5610,22 @@ struct FakeClock {
     std::chrono::milliseconds slept {0};
     std::function<void()> on_sleep;
     std::function<uint64_t()> random;
+    // A resolver runs on its own thread and may move the clock (TSan).
+    std::mutex lock;
+
+    void Advance(std::chrono::nanoseconds duration) {
+        std::lock_guard<std::mutex> guard(lock);
+        now += std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration);
+    }
 
     OracleConnectEnvironment Environment() {
         OracleConnectEnvironment environment;
-        environment.now = [this] { return now; };
+        environment.now = [this] {
+            std::lock_guard<std::mutex> guard(lock);
+            return now;
+        };
         environment.sleep = [this](std::chrono::milliseconds duration) {
-            now += duration;
+            Advance(duration);
             slept += duration;
             if (on_sleep) {
                 on_sleep();
@@ -6382,7 +6396,7 @@ static void TestBudgetHoldsThroughTheListenerExchange() {
         network.Answer("scan", 1521, AcceptPacketBytes(false));
         ScopedOracleTransportFactory installed(network.Factory());
         ScopedOracleHostResolver resolver([&](const std::string &host, uint16_t) {
-            clock.now += std::chrono::seconds(5);
+            clock.Advance(std::chrono::seconds(5));
             return std::vector<std::string> {host};
         });
         ExpectConnectFailure(ConnectFailure::BUDGET_EXHAUSTED, [&] { (void)TnsClientConnection::Connect(config); });
@@ -6998,6 +7012,12 @@ static void TestSessionPool() {
     {
         auto lease = pool.Acquire();
         lease.Poison();
+    }
+    CHECK(first->closes == 1 && pool.IdleCount() == 0 && pool.LiveCount() == 0);
+    {
+        // A cancel the server has not answered yet would break the next call: not kept.
+        auto lease = pool.Acquire();
+        first->cancel_pending = true;
     }
     CHECK(first->closes == 1 && pool.IdleCount() == 0 && pool.LiveCount() == 0);
 

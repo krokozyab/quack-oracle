@@ -140,6 +140,13 @@ void OracleSessionPool::Release(std::shared_ptr<OracleSession> session, bool poi
     }
     if (!poisoned) {
         try {
+            poisoned = session->CancellationPending();
+        } catch (...) {
+            poisoned = true;
+        }
+    }
+    if (!poisoned) {
+        try {
             const auto now = clock();
             std::lock_guard<std::mutex> guard(mutex);
             // The one step that can fail, taken before the session moves.
