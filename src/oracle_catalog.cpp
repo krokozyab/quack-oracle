@@ -1982,6 +1982,9 @@ public:
         }
         const auto name = state->ResolveObjectName(info.GetQualifiedName().Name().GetIdentifierName());
         if (name.empty()) {
+            if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+                return; // ALTER TABLE IF EXISTS on a table that is not there
+            }
             throw CatalogException("Oracle table not found");
         }
         auto &alter = info.Cast<AlterTableInfo>();

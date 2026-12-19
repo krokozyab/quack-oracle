@@ -3520,6 +3520,13 @@ void TestMultipleOracleSchemasShareTransactionsAndIsolateMetadata() {
     database.Run("PREPARE main_read AS SELECT * FROM o.main.RV_T;");
     database.Run("ALTER TABLE o.APP.RV_T ADD COLUMN X INTEGER DEFAULT 7;");
     CHECK(database.Query("EXECUTE main_read;")->ColumnCount()==3);
+    // ALTER TABLE IF EXISTS on a missing table is a no-op; without IF EXISTS it is an error.
+    {
+        auto missing_if_exists = database.Query("ALTER TABLE IF EXISTS o.HR.RV_MISSING ADD COLUMN X INTEGER;");
+        if (missing_if_exists->HasError()) { std::cerr << "alter if exists: " << missing_if_exists->GetError() << "\n"; }
+        CHECK(!missing_if_exists->HasError());
+        CHECK(database.Query("ALTER TABLE o.HR.RV_MISSING ADD COLUMN X INTEGER;")->HasError());
+    }
     // A generated column is refused before any DDL, not dropped from it.
     CHECK(database.Query("CREATE TABLE o.HR.RV_GEN(A INTEGER, B INTEGER GENERATED ALWAYS AS (A + 1));")->HasError());
     CHECK(!models["HR"].count("RV_GEN"));
