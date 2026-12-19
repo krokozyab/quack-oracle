@@ -689,6 +689,10 @@ unique_ptr<GlobalTableFunctionState> OracleAggregateInit(ClientContext &context,
                                                          TableFunctionInitInput &input);
 
 void OverlayDictionaryColumn(OracleColumn &described, const OracleColumn &dictionary);
+//! Refuses a described column whose wire type, precision, scale or character
+//! form is not what the dictionary said when the table was attached.
+void RequireDescribedAsInDictionary(const std::string &object_name, const OracleColumn &dictionary,
+                                    const OracleColumn &actual);
 //! The change number to read a heap table at, or empty when it cannot be pinned
 //! (a view, an index-organized, clustered or temporary table, or no flashback).
 //! The change number every scan of this statement reads at when oracle_consistent_read is on, else empty.

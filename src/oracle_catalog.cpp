@@ -2779,32 +2779,7 @@ std::vector<OracleColumn> ProjectedDescribe(const OracleQueryBindData &bind, con
             continue;
         }
         const auto &dictionary = bind.columns[selected[index]];
-        const auto &actual = columns[index];
-        const auto character_form = [](const OracleColumn &column) {
-            // The dictionary gives a character column no form; the describe says 1.
-            return (column.oracle_type == 1 || column.oracle_type == 96 || column.oracle_type == 112 ||
-                    column.oracle_type == 8) &&
-                           column.character_set_form == 0
-                       ? uint8_t(1)
-                       : column.character_set_form;
-        };
-        const auto number_scale = [](const OracleColumn &column) {
-            // Unconstrained NUMBER is described with either 0 or -127 scale.
-            return column.precision == 0 && column.scale == -127 ? 0 : column.scale;
-        };
-        const bool number_changed = dictionary.oracle_type == 2 &&
-            (actual.precision != dictionary.precision || number_scale(actual) != number_scale(dictionary));
-        const bool temporal_changed = (dictionary.oracle_type == 180 || dictionary.oracle_type == 181 ||
-                                       dictionary.oracle_type == 231 || dictionary.oracle_type == 182 ||
-                                       dictionary.oracle_type == 183) && actual.scale != dictionary.scale;
-        if (dictionary.oracle_type != 0 &&
-            (actual.oracle_type != dictionary.oracle_type || number_changed || temporal_changed ||
-             character_form(actual) != character_form(dictionary) ||
-             ((dictionary.oracle_type == 1 || dictionary.oracle_type == 96) &&
-              MappedType(actual) != MappedType(dictionary)))) {
-            throw IOException("Oracle ATTACH table '%s' column '%s' wire type changed or its precision, scale or character form changed; DETACH and ATTACH to refresh its schema",
-                              bind.object_name, dictionary.name);
-        }
+        RequireDescribedAsInDictionary(bind.object_name, dictionary, columns[index]);
         if (columns[index].name != dictionary.name) {
             throw IOException("Oracle ATTACH table '%s' returned column '%s' where '%s' was selected",
                               bind.object_name, columns[index].name, dictionary.name);
@@ -3122,6 +3097,35 @@ void OverlayDictionaryColumn(OracleColumn &described, const OracleColumn &dictio
             described.vector_format = dictionary.vector_format;
             described.vector_flags = dictionary.vector_flags;
         }
+}
+
+void RequireDescribedAsInDictionary(const std::string &object_name, const OracleColumn &dictionary,
+                                    const OracleColumn &actual) {
+    const auto character_form = [](const OracleColumn &column) {
+        // The dictionary gives a character column no form; the describe says 1.
+        return (column.oracle_type == 1 || column.oracle_type == 96 || column.oracle_type == 112 ||
+                column.oracle_type == 8) &&
+                       column.character_set_form == 0
+                   ? uint8_t(1)
+                   : column.character_set_form;
+    };
+    const auto number_scale = [](const OracleColumn &column) {
+        // Unconstrained NUMBER is described with either 0 or -127 scale.
+        return column.precision == 0 && column.scale == -127 ? 0 : column.scale;
+    };
+    const bool number_changed = dictionary.oracle_type == 2 &&
+        (actual.precision != dictionary.precision || number_scale(actual) != number_scale(dictionary));
+    const bool temporal_changed = (dictionary.oracle_type == 180 || dictionary.oracle_type == 181 ||
+                                   dictionary.oracle_type == 231 || dictionary.oracle_type == 182 ||
+                                   dictionary.oracle_type == 183) && actual.scale != dictionary.scale;
+    if (dictionary.oracle_type != 0 &&
+        (actual.oracle_type != dictionary.oracle_type || number_changed || temporal_changed ||
+         character_form(actual) != character_form(dictionary) ||
+         ((dictionary.oracle_type == 1 || dictionary.oracle_type == 96) &&
+          MappedType(actual) != MappedType(dictionary)))) {
+        throw IOException("Oracle ATTACH table '%s' column '%s' wire type changed or its precision, scale or character form changed; DETACH and ATTACH to refresh its schema",
+                          object_name, dictionary.name);
+    }
 }
 
 void OpenProjectedScan(ClientContext &context, OracleQueryBindData &bind, const std::vector<column_t> &selected,

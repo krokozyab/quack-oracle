@@ -3920,6 +3920,9 @@ void FillDeferredColumns(OracleQueryGlobalState &state, DataChunk &output, const
                                   static_cast<uint64_t>(plan.heavy_columns.size() + 1));
             }
             for (size_t heavy = 0; heavy < plan.heavy_columns.size(); heavy++) {
+                // The same check the scan's own describe passed: the table may
+                // have changed between the scan's open and this read.
+                RequireDescribedAsInDictionary(plan.source, plan.heavy_columns[heavy], described[heavy + 1]);
                 OverlayDictionaryColumn(described[heavy + 1], plan.heavy_columns[heavy]);
             }
             for (;;) {

@@ -3312,6 +3312,12 @@ void TestHeavyColumnsAreReadAfterTheFilter() {
         heavy = heavy || query.find("WHERE ROWID IN (CHARTOROWID('AAAROW1'))") != std::string::npos;
     }
     CHECK(light && heavy);
+    // A column whose type changed between the scan's open and its deferred read
+    // is refused, not decoded under the type it used to have.
+    script->routes[3].second.columns[1] = Column("BODY", 1);
+    auto changed = database.Query("SELECT ID, BODY FROM ora.main.DOCS WHERE LABEL LIKE 'sec%';");
+    CHECK(changed->HasError() && changed->GetError().find("wire type changed") != std::string::npos);
+    script->routes[3].second.columns[1] = Column("BODY", 112);
     // A filter that reads the column is applied to the whole row, which is read at once.
     script->queries.clear();
     CHECK(!database.Query("SELECT ID FROM ora.main.DOCS WHERE LABEL LIKE 'sec%' AND BODY LIKE 'x%';")->HasError());
