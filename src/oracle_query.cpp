@@ -1164,6 +1164,8 @@ void OracleStatusFunction(ClientContext &, TableFunctionInput &input, DataChunk 
 }
 
 unique_ptr<GlobalTableFunctionState> OracleExecuteInit(ClientContext &context, TableFunctionInitInput &input) {
+    // Recheck at execution: a prepared plan can run inside a later transaction.
+    RequireAutoCommit(context, "oracle_execute");
     const auto &bind = input.bind_data->Cast<OracleExecuteBindData>();
     try {
         auto session = OpenOracleSession(bind.config, bind.password);
@@ -1250,6 +1252,7 @@ unique_ptr<FunctionData> OracleExecuteManyBind(ClientContext &context, TableFunc
 }
 
 unique_ptr<GlobalTableFunctionState> OracleExecuteManyInit(ClientContext &context, TableFunctionInitInput &input) {
+    RequireAutoCommit(context, "oracle_execute_many");
     const auto &bind = input.bind_data->Cast<OracleExecuteManyBindData>();
     std::unique_ptr<OracleSession> session;
     try {

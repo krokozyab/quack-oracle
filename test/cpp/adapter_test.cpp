@@ -7284,6 +7284,18 @@ void TestRawCatalogTransactionsPinReadsAndWrites() {
     database.Run("ROLLBACK;");
     database.Run("EXECUTE admin_plan;");
     CHECK(script->admin_executes.size() == 1);
+    // The same recheck for the standalone writers, which commit on their own.
+    database.Run("PREPARE execute_plan AS SELECT * FROM oracle_execute('ora', 'DELETE FROM items');");
+    database.Run("PREPARE many_plan AS SELECT * FROM oracle_execute_many('ora', 'DELETE FROM items WHERE id = :1', [[1]]);");
+    const auto prepared_sessions = script->sessions_opened;
+    const auto prepared_commits = script->commits;
+    database.Run("BEGIN;");
+    CHECK(database.Query("EXECUTE execute_plan;")->HasError());
+    database.Run("ROLLBACK;");
+    database.Run("BEGIN;");
+    CHECK(database.Query("EXECUTE many_plan;")->HasError());
+    database.Run("ROLLBACK;");
+    CHECK(script->sessions_opened == prepared_sessions && script->commits == prepared_commits);
 
     database.Run("PREPARE lake_read AS SELECT * FROM oracle_query_transaction('tx', 'SELECT 42 FROM dual');");
     database.Run("BEGIN;");
