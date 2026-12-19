@@ -4534,6 +4534,21 @@ static void TestLobLocatorsSurviveARowContinuation() {
 // A wide continuation where both count encodings decode: UB2 02 01 01 (257)
 // with its bitmap at byte 4, and little-endian 02 01 (258) with its bitmap at
 // byte 3. Taking the first reading merged 258 columns where 257 changed.
+// Two callers expire one deadline; the first to finish must not lift the expiry the other waits on.
+static void TestIoDeadlineExpiryIsCounted() {
+    OracleIoDeadline source;
+    const auto later = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    source.Set(later);
+    source.Expire();
+    source.Expire();
+    source.Release();
+    CHECK(source.Get() && *source.Get() <= std::chrono::steady_clock::now());
+    source.Release();
+    CHECK(source.Get() == OracleIoDeadline::Deadline(later));
+    source.Release(); // an extra Release does not go below zero
+    CHECK(source.Get() == OracleIoDeadline::Deadline(later));
+}
+
 static void TestWideContinuationAmbiguousCount() {
     constexpr size_t columns = 300;
     const auto prefix = [](std::vector<uint8_t> head, size_t set_bits) {
@@ -10061,6 +10076,7 @@ int main() {
     TestLobRowDataCarriesALocator();
     TestLobLocatorsSurviveARowContinuation();
     TestWideContinuationAmbiguousCount();
+    TestIoDeadlineExpiryIsCounted();
     TestLobGetLengthResponse();
     TestLobReadResponseIsUtf16ForAClob();
     TestLobReadResponseIsRawForABlob();

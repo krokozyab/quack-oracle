@@ -86,7 +86,7 @@ constexpr auto ORACLE_CANCEL_GRACE = std::chrono::seconds(2);
 class OracleCallerInterruptScope {
 public:
     explicit OracleCallerInterruptScope(ClientContext &context_p, std::function<void()> cancel_p = nullptr)
-        : context(context_p), source(OracleIoDeadlineFor(context)), previous(source->Get()),
+        : context(context_p), source(OracleIoDeadlineFor(context)),
           cancel(std::move(cancel_p)) {
         Check();
         watcher = std::thread([this] {
@@ -108,9 +108,7 @@ public:
                     if (sent && wake.wait_for(guard, ORACLE_CANCEL_GRACE, [this] { return stop; })) {
                         return;
                     }
-                    const auto now = std::chrono::steady_clock::now();
-                    const auto current = source->Get();
-                    source->Set(current ? (std::min)(*current, now) : now);
+                    source->Expire();
                     signalled = true;
                     return;
                 }
@@ -120,7 +118,7 @@ public:
     }
     ~OracleCallerInterruptScope() {
         Stop();
-        if (signalled) { source->Set(previous); }
+        if (signalled) { source->Release(); }
     }
     void Stop() {
         { std::lock_guard<std::mutex> guard(lock); stop = true; }
@@ -137,7 +135,6 @@ public:
 private:
     ClientContext &context;
     std::shared_ptr<oracle_scanner::OracleIoDeadline> source;
-    oracle_scanner::OracleIoDeadline::Deadline previous;
     std::function<void()> cancel;
     std::mutex lock;
     std::condition_variable wake;
@@ -2784,6 +2781,16 @@ unique_ptr<GlobalTableFunctionState> OracleCursorInit(ClientContext &, TableFunc
 }
 
 } // namespace
+
+std::unique_ptr<OracleCursor> OpenOracleCursorInterruptibly(ClientContext &context, OracleSession &session,
+                                                            const std::function<std::unique_ptr<OracleCursor>()> &open) {
+    try {
+        return InterruptibleOracleCall(context, session, open);
+    } catch (...) {
+        ThrowIfInterrupted(context);
+        throw;
+    }
+}
 
 // DuckDB hands a scan a system sample only when the scan has said it takes one
 // and there are no filters (a sample is taken before a filter, not after). A

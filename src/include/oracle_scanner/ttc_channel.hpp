@@ -71,7 +71,8 @@ private:
     bool oob_acknowledged = false;
     bool first_response_received = false;
     std::atomic<bool> cancellation_requested {false};
-    std::mutex outbound_mutex;
+    // Timed, so a cancel waits a bounded time behind a write that is stuck.
+    std::timed_mutex outbound_mutex;
     std::recursive_mutex call_mutex;
 };
 

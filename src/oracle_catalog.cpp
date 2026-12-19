@@ -3159,9 +3159,10 @@ void OpenProjectedScan(ClientContext &context, OracleQueryBindData &bind, const 
             for (const auto column : selected) {
                 projected.push_back(column < bind.columns.size() ? bind.columns[column] : OracleColumn());
             }
-            cursor = OpenOracleScalarRead(session.Get(), sql, projected);
+            cursor = OpenOracleCursorInterruptibly(context, session.Get(),
+                                                   [&] { return OpenOracleScalarRead(session.Get(), sql, projected); });
         } else {
-            cursor = session->Query(sql, {});
+            cursor = OpenOracleCursorInterruptibly(context, session.Get(), [&] { return session->Query(sql, {}); });
         }
         if (opening) {
             opening->sql = sql;
@@ -3169,6 +3170,9 @@ void OpenProjectedScan(ClientContext &context, OracleQueryBindData &bind, const 
             opening->query_nanoseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - query_started).count());
         }
+    } catch (const InterruptException &) {
+        session.Poison();
+        throw;
     } catch (const std::exception &error) {
         session.Poison();
         throw IOException("Oracle ATTACH could not open table '%s': %s", bind.object_name, error.what());

@@ -11,11 +11,23 @@ namespace oracle_scanner {
 class OracleIoDeadline {
 public:
     using Deadline = std::optional<std::chrono::steady_clock::time_point>;
-    Deadline Get() const { std::lock_guard<std::mutex> guard(lock); return deadline; }
+    Deadline Get() const {
+        std::lock_guard<std::mutex> guard(lock);
+        // Expired while any holder says so; the steady clock's epoch has passed.
+        return expired_holders > 0 ? Deadline(std::chrono::steady_clock::time_point {}) : deadline;
+    }
     void Set(Deadline value) { std::lock_guard<std::mutex> guard(lock); deadline = value; }
+    // Expires the deadline until every Expire has its Release, so one caller
+    // that finishes does not lift an expiry another still depends on.
+    void Expire() { std::lock_guard<std::mutex> guard(lock); expired_holders++; }
+    void Release() {
+        std::lock_guard<std::mutex> guard(lock);
+        if (expired_holders > 0) { expired_holders--; }
+    }
 private:
     mutable std::mutex lock;
     Deadline deadline;
+    size_t expired_holders = 0;
 };
 
 class ScopedOracleIoDeadline {

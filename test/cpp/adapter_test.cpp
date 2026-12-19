@@ -7885,6 +7885,38 @@ void TestInterruptWithoutCancelAnswer() {
     CHECK(abandoned);
 }
 
+// An attached catalog keeps the config of the connection that attached it. A
+// scan from another connection must still wait on its own connection's
+// deadline, or an interrupt there reaches nothing a server that does not answer
+// the cancel would honour, and the scan runs on to the read timeout.
+void TestInterruptReachesAScanFromAnotherConnection() {
+    std::vector<OracleColumn> text {Column("NAME", 1)};
+    auto script = std::make_shared<FakeScript>();
+    script->routes.push_back({"SELECT USER FROM DUAL", {{Column("USER", 1)}, {{Text("APP")}}}});
+    script->routes.push_back({"FROM user_tables", {text, {{Text("ITEMS")}}}});
+    script->routes.push_back({"FROM user_views", {text, {}}});
+    script->routes.push_back(
+        {"FROM user_tab_columns",
+         {{Column("TABLE_NAME", 1), Column("COLUMN_NAME", 1), Column("DATA_TYPE", 1), Column("DATA_LENGTH", 2),
+           Column("DATA_PRECISION", 2), Column("DATA_SCALE", 2), Column("NULLABLE", 1)},
+          {{Text("ITEMS"), Text("ID"), Text("NUMBER"), Number("22"), Number("10"), Number("0"), Text("N")}}}});
+    script->routes.push_back({"FROM user_constraints", {{Column("TABLE_NAME", 1), Column("COLUMN_NAME", 1)}, {}}});
+    script->tables["ITEMS"] = {{Column("ID", 2, 10, 0)}, {{Number("1")}}};
+    script->cancel_answers = false;
+    auto factory = InstallFake(script);
+    TestDatabase database;
+    database.Run("ATTACH 'ora' AS o (TYPE oracle_scanner);");
+    database.Run("SET oracle_session_pool_size = 0;");
+    script->block_until_deadline = "FROM \"ITEMS\"";
+    const auto outcome = InterruptAfterStart(database, "SELECT * FROM o.ITEMS;");
+    script->block_until_deadline.clear();
+    if (outcome.first.find("INTERRUPT") == std::string::npos || outcome.second >= std::chrono::seconds(4)) {
+        std::cerr << "scan from another connection: " << outcome.first << " after " << outcome.second.count()
+                  << " ms\n";
+    }
+    CHECK(outcome.first.find("INTERRUPT") != std::string::npos && outcome.second < std::chrono::seconds(4));
+}
+
 static size_t CountQueries(const FakeScript &script, const std::string &sql) {
     return static_cast<size_t>(std::count(script.queries.begin(), script.queries.end(), sql));
 }
@@ -8099,6 +8131,7 @@ void TestCompositeTransactionDml() {
 int main() {
     TestReviewedResultShapes();
     TestObjectWithoutColumnsKeepsTheDatabase();
+    TestInterruptReachesAScanFromAnotherConnection();
     TestTypedTransactionQuery();
     TestCompositeTransactionDml();
     TestReadOnlyHiddenCatalogGuardsWrites();

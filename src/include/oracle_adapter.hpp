@@ -676,6 +676,11 @@ void RegisterOracleOptimizer(DatabaseInstance &db);
 //! Refuses an attached INSERT or UPDATE when the optimizer extension, which
 //! refuses explicit DEFAULT values in them, does not run.
 void RequireOracleWriteChecks(ClientContext &context);
+//! Opens a cursor so that an interrupt of the caller cancels it on the server
+//! and, when the server does not answer, expires the wait; an interrupted open
+//! throws DuckDB's InterruptException.
+std::unique_ptr<OracleCursor> OpenOracleCursorInterruptibly(ClientContext &context, OracleSession &session,
+                                                            const std::function<std::unique_ptr<OracleCursor>()> &open);
 //! The finalizer of an AVG computed from an Oracle SUM and COUNT. Registered so
 //! a plan holding it can be deserialized; only the optimizer places it.
 ScalarFunction OracleFinalizeAverageFunction();

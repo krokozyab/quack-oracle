@@ -315,20 +315,6 @@ static bool IsIpAddress(const std::string &value) {
 #endif
 }
 
-// The wait for one blocking step: the transport's own timeout, cut down to
-// whatever is left before `deadline` when there is one. An expired deadline is
-// no time at all.
-static std::chrono::microseconds StepTimeout(uint32_t timeout_seconds,
-                                             const std::optional<std::chrono::steady_clock::time_point> &deadline) {
-    auto wait = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::seconds(timeout_seconds));
-    if (deadline) {
-        const auto left =
-            std::chrono::duration_cast<std::chrono::microseconds>(*deadline - std::chrono::steady_clock::now());
-        wait = (std::max)(std::chrono::microseconds(0), (std::min)(wait, left));
-    }
-    return wait;
-}
-
 // Waits up to `wait` for one socket to become readable and/or writable, and
 // answers as select() does: above zero ready, zero timed out, below zero failed.
 // POSIX waits with poll(), since select() cannot name a descriptor at or past
@@ -370,16 +356,31 @@ static int WaitForSocket(int socket_fd, bool for_read, bool for_write, std::chro
 #endif
 }
 
+static bool WaitForSocketUntil(int socket_fd, bool want_read, bool want_write, uint32_t timeout_seconds,
+                              const std::optional<std::chrono::steady_clock::time_point> &deadline,
+                              const std::shared_ptr<OracleIoDeadline> &source,
+                              const std::shared_ptr<OracleIoDeadlineBinding> &binding);
+
 static bool WaitForBio(BIO *bio, uint32_t timeout_seconds,
                        const std::optional<std::chrono::steady_clock::time_point> &deadline,
                        const std::shared_ptr<OracleIoDeadline> &source,
                        const std::shared_ptr<OracleIoDeadlineBinding> &binding) {
-    const bool polled = source || binding;
     int socket_fd = -1;
     if (BIO_get_fd(bio, &socket_fd) < 0 || socket_fd < 0) { return false; }
     const auto want_read = BIO_should_read(bio);
     const auto want_write = BIO_should_write(bio);
     if (!want_read && !want_write) { return false; }
+    return WaitForSocketUntil(socket_fd, want_read != 0, want_write != 0, timeout_seconds, deadline, source, binding);
+}
+
+// Waits on the socket itself, within the transport timeout and the caller's
+// deadline, re-reading that deadline every 50 ms when it can move (an
+// interrupt moves it).
+static bool WaitForSocketUntil(int socket_fd, bool want_read, bool want_write, uint32_t timeout_seconds,
+                              const std::optional<std::chrono::steady_clock::time_point> &deadline,
+                              const std::shared_ptr<OracleIoDeadline> &source,
+                              const std::shared_ptr<OracleIoDeadlineBinding> &binding) {
+    const bool polled = source || binding;
     // One absolute read budget: polling must never restart the timeout.
     auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
     if (deadline && *deadline < limit) { limit = *deadline; }
@@ -391,7 +392,7 @@ static bool WaitForBio(BIO *bio, uint32_t timeout_seconds,
         if (now >= effective) { return false; }
         auto wait = std::chrono::duration_cast<std::chrono::microseconds>(effective - now);
         if (polled) { wait = (std::min)(wait, std::chrono::microseconds(50000)); }
-        const auto ready = WaitForSocket(socket_fd, want_read != 0, want_write != 0, wait);
+        const auto ready = WaitForSocket(socket_fd, want_read, want_write, wait);
         if (ready > 0) { return true; }
         if (ready < 0 || !polled) { return false; }
     }
@@ -768,6 +769,32 @@ size_t OpenSslByteStream::Write(const uint8_t *source, size_t size) {
     }
     const ScopedSigPipeBlock no_sigpipe;
     const auto requested = static_cast<int>((std::min)(size, static_cast<size_t>((std::numeric_limits<int>::max)())));
+#if !defined(_WIN32)
+    if (!implementation->use_tls) {
+        // Plain TCP writes go to the socket, not the BIO a reading thread may
+        // be inside: a cancel marker is written while a response is read, and
+        // a BIO's retry flags are not safe to change from two threads.
+        while (true) {
+            const auto deadline = implementation->EffectiveDeadline();
+            if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+                throw ProtocolError(ProtocolErrorKind::TRUNCATED, "Oracle IO deadline expired");
+            }
+            const auto sent = send(implementation->socket_fd, source, static_cast<size_t>(requested), 0);
+            if (sent > 0) {
+                return static_cast<size_t>(sent);
+            }
+            if (sent < 0 && errno == EINTR) {
+                continue;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                WaitForSocketUntil(implementation->socket_fd, false, true, implementation->read_timeout_seconds,
+                                   deadline, implementation->source, implementation->binding)) {
+                continue;
+            }
+            throw ProtocolError(ProtocolErrorKind::INVALID_STATE, "Oracle TCP write failed or timed out");
+        }
+    }
+#endif
     while (true) {
         const auto deadline = implementation->EffectiveDeadline();
         if (deadline && std::chrono::steady_clock::now() >= *deadline) {
@@ -810,11 +837,13 @@ void OpenSslByteStream::SendUrgent(uint8_t value) {
         if (sent == 1) {
             return;
         }
-        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (WaitForSocket(implementation->socket_fd, false, true,
-                              StepTimeout(implementation->read_timeout_seconds, deadline)) > 0) {
-                continue;
-            }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            WaitForSocketUntil(implementation->socket_fd, false, true, implementation->read_timeout_seconds, deadline,
+                               implementation->source, implementation->binding)) {
+            continue;
         }
         throw ProtocolError(ProtocolErrorKind::INVALID_STATE, "Oracle TCP urgent-byte send failed");
     }

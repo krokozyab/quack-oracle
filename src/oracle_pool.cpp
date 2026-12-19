@@ -11,6 +11,7 @@
 // can return a session to a pool without more care than the win is worth.
 
 #include "oracle_adapter.hpp"
+#include "oracle_io_deadline.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -110,6 +111,10 @@ OracleSessionHandle AcquireOracleReadSession(ClientContext &context, const std::
                                              const std::string &catalog_name, const ConnectionConfig &original_config,
                                              const std::string &password) {
     auto config = original_config;
+    // The caller's deadline, not the one of the context that resolved the
+    // secret: an ATTACH keeps the config it made, and an interrupt of a later
+    // query moves only that query's connection's deadline.
+    config.io_deadline = OracleIoDeadlineFor(context);
     Value cache_setting;
     if (context.TryGetCurrentSetting("oracle_statement_cache", cache_setting) && !cache_setting.IsNull()) {
         config.statement_cache = BooleanValue::Get(cache_setting);
