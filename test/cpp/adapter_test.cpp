@@ -6601,6 +6601,17 @@ void TestSnapshotRefreshStaysInItsDatabase() {
           ambiguous->GetError().find("other.main.snap") != std::string::npos);
     CHECK(!database.Query("SELECT * FROM oracle_snapshot_refresh('other.main.snap')")->HasError());
     CHECK(!database.Query("SELECT * FROM oracle_snapshot_refresh('memory.main.snap')")->HasError());
+    // The catalog named in another case pins the same SCN it records; it used to read live.
+    const auto queries_before = script->queries.size();
+    auto cased = database.Query(
+        "SELECT * FROM oracle_snapshot('ORA', 'cased', 'SELECT * FROM ora.main.QUACK_DEMO_DEPARTMENTS');");
+    CHECK(!cased->HasError() && cased->GetValue(2, 0).ToString() == "4242");
+    bool cased_pinned = false;
+    for (auto index = queries_before; index < script->queries.size(); index++) {
+        cased_pinned = cased_pinned ||
+                       script->queries[index].find("FROM \"QUACK_DEMO_DEPARTMENTS\" AS OF SCN 4242") != std::string::npos;
+    }
+    CHECK(cased_pinned);
     std::cout << "a snapshot refresh rebuilds its own table and no other" << std::endl;
 }
 
