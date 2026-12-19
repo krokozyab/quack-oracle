@@ -108,15 +108,37 @@ TtcRowContinuationPrefix DecodeRowContinuationPrefix(const uint8_t *data, size_t
     };
 
     const auto little_endian_count = reader.ReadUInt16LE();
-    if (auto decoded = decode(reader, little_endian_count)) {
-        return std::move(*decoded);
-    }
+    auto little_endian = decode(reader, little_endian_count);
 
+    // A UB2 is written in its shortest form: one byte for 1..255, two for 256
+    // and up. A form that is not shortest is not this profile, which removes
+    // every overlap with the classic form below 256 columns.
+    std::optional<TtcRowContinuationPrefix> universal;
+    const auto universal_length = data[1];
     ByteReader universal_reader(data, size);
     universal_reader.ReadByte();
     const auto universal_count = universal_reader.ReadUB2();
-    if (auto decoded = decode(universal_reader, universal_count)) {
-        return std::move(*decoded);
+    const bool shortest = (universal_length == 0 && universal_count == 0) ||
+                          (universal_length == 1 && universal_count >= 1 && universal_count <= 255) ||
+                          (universal_length == 2 && universal_count >= 256);
+    if (shortest) {
+        // Decoded without the reused buffer, which the classic result may hold.
+        universal = decode(universal_reader, universal_count);
+    }
+    // An empty selection reads the same either way; the classic form stays
+    // the choice there, as before.
+    if (little_endian && universal && little_endian->present_columns != universal->present_columns) {
+        // Wide rows only: both readings hold and disagree. Guessing would
+        // merge the wrong columns, so the fetch fails instead.
+        throw ProtocolError(ProtocolErrorKind::MALFORMED,
+                            "TTC row continuation is ambiguous between its two count encodings for " +
+                                std::to_string(column_count) + " columns");
+    }
+    if (little_endian) {
+        return std::move(*little_endian);
+    }
+    if (universal) {
+        return std::move(*universal);
     }
     throw ProtocolError(ProtocolErrorKind::MALFORMED, "TTC row continuation count and bitmap disagree with " +
                                                           std::to_string(column_count) + " described columns");

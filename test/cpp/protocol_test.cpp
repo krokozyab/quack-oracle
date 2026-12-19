@@ -83,6 +83,7 @@
 #include "oracle_scanner/ttc_row_data.hpp"
 #include "oracle_scanner/ttc_negotiation.hpp"
 #include "oracle_scanner/ttc_o5logon.hpp"
+#include "oracle_scanner/ttc_row_shape.hpp"
 #include "oracle_scanner/session_factory.hpp"
 #include "oracle_scanner/session_pool.hpp"
 #include "oracle_scanner/value_codec.hpp"
@@ -4526,6 +4527,34 @@ static void TestLobLocatorsSurviveARowContinuation() {
     // Every row holds a different locator: they are per value, not a template.
     CHECK(*decoded.rows[0][0] != *decoded.rows[1][0]);
     CHECK(decoded.exhausted);
+}
+
+// A wide continuation where both count encodings decode: UB2 02 01 01 (257)
+// with its bitmap at byte 4, and little-endian 02 01 (258) with its bitmap at
+// byte 3. Taking the first reading merged 258 columns where 257 changed.
+static void TestWideContinuationAmbiguousCount() {
+    constexpr size_t columns = 300;
+    const auto prefix = [](std::vector<uint8_t> head, size_t set_bits) {
+        std::vector<uint8_t> bytes = std::move(head);
+        std::vector<uint8_t> bitmap((columns + 7) / 8, 0);
+        for (size_t bit = 0; bit < set_bits; bit++) {
+            bitmap[bit / 8] |= static_cast<uint8_t>(1U << (bit % 8));
+        }
+        bytes.insert(bytes.end(), bitmap.begin(), bitmap.end());
+        bytes.push_back(0x00);
+        return bytes;
+    };
+    const auto ambiguous = prefix({0x15, 0x02, 0x01, 0x01}, 257);
+    ExpectError(ProtocolErrorKind::MALFORMED,
+                [&] { (void)DecodeRowContinuationPrefix(ambiguous.data(), ambiguous.size(), columns); });
+    // 256 changed columns: the little-endian reading counts 257 bits for 258, so only UB2 holds.
+    const auto wide = prefix({0x15, 0x02, 0x01, 0x00}, 256);
+    const auto decoded = DecodeRowContinuationPrefix(wide.data(), wide.size(), columns);
+    CHECK(decoded.present_columns.size() == 256 && decoded.bytes_consumed == 4 + (columns + 7) / 8);
+    // Below 256 columns a two-byte UB2 is not shortest form, so the classic reading stands.
+    const std::vector<uint8_t> classic {0x15, 0x02, 0x00, 0x06, 0x00};
+    CHECK(DecodeRowContinuationPrefix(classic.data(), classic.size(), 3).present_columns ==
+          std::vector<size_t>({1, 2}));
 }
 
 // GET_LENGTH answers with the return parameter, the echoed locator and the
@@ -10007,6 +10036,7 @@ int main() {
     TestZeroWidthColumnsCarryNoRowBytes();
     TestLobRowDataCarriesALocator();
     TestLobLocatorsSurviveARowContinuation();
+    TestWideContinuationAmbiguousCount();
     TestLobGetLengthResponse();
     TestLobReadResponseIsUtf16ForAClob();
     TestLobReadResponseIsRawForABlob();
