@@ -1318,6 +1318,16 @@ void OptimizeOraclePlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperat
 
 } // namespace
 
+void RequireOracleWriteChecks(ClientContext &context) {
+    // The pre-optimizer pass refuses explicit DEFAULTs; with the optimizer off
+    // it never runs, and by physical planning the VALUES it would read have
+    // moved into the physical plan. Refuse the write rather than store NULL.
+    if (Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION)) {
+        throw NotImplementedException("Oracle INSERT and UPDATE need the optimizer, which checks for explicit DEFAULT "
+                                      "values; run PRAGMA enable_optimizer or use oracle_execute");
+    }
+}
+
 ScalarFunction OracleFinalizeAverageFunction() {
     ScalarFunction function(Identifier("__oracle_scanner_finalize_average"),
                             {LogicalType::HUGEINT, LogicalType::BIGINT, LogicalType::DOUBLE, LogicalType::BOOLEAN},

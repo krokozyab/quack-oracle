@@ -5754,6 +5754,19 @@ void TestAttachedUpsertsUseOracleMerge() {
         CHECK(result->HasError() && result->GetError().find("explicit DEFAULT") != std::string::npos);
         CHECK(script->counted_executes.size() == writes);
     }
+    // With the optimizer off its pass never runs, so an INSERT or UPDATE is refused outright.
+    database.Run("PRAGMA disable_optimizer;");
+    for (const auto *sql : {"INSERT INTO ora.main.ITEMS VALUES (90,DEFAULT);",
+                            "INSERT INTO ora.main.ITEMS(ID,LABEL) VALUES (90,DEFAULT) RETURNING ID;",
+                            "UPDATE ora.main.ITEMS SET LABEL=DEFAULT WHERE ID=1;",
+                            "UPDATE ora.main.ITEMS SET ID=DEFAULT;"}) {
+        const auto writes = script->counted_executes.size();
+        const auto commits = script->commits;
+        auto result = database.Query(sql);
+        CHECK(result->HasError() && result->GetError().find("explicit DEFAULT") != std::string::npos);
+        CHECK(script->counted_executes.size() == writes && script->commits == commits);
+    }
+    database.Run("PRAGMA enable_optimizer;");
     database.Run("INSERT INTO ora.main.ITEMS(ID) VALUES (92);");
     CHECK(script->counted_executes.back().find("INSERT INTO \"ITEMS\" (\"ID\")") == 0);
     database.Run("INSERT INTO ora.main.ITEMS VALUES (93,NULL);");

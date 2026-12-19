@@ -2082,6 +2082,7 @@ public:
 
     PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
                                  optional_ptr<PhysicalOperator> plan) override {
+        RequireOracleWriteChecks(context);
         auto &table = op.table.Cast<OracleAttachedTableEntry>();
         return PlanOracleInsert(context, planner, op, plan, table.OracleColumns(),
                                 table.WriteTarget(static_cast<const std::string &>(GetAttached().GetName())));
@@ -2101,6 +2102,7 @@ public:
 
     PhysicalOperator &PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
                                  PhysicalOperator &plan) override {
+        RequireOracleWriteChecks(context);
         auto &table = op.table.Cast<OracleAttachedTableEntry>();
         return PlanOracleUpdate(context, planner, op, plan, table.OracleColumns(),
                                 table.WriteTarget(static_cast<const std::string &>(GetAttached().GetName())));

@@ -665,6 +665,9 @@ struct OracleScanOpening {
 };
 //! Installs the plan rewrites for attached tables (src/oracle_optimizer.cpp).
 void RegisterOracleOptimizer(DatabaseInstance &db);
+//! Refuses an attached INSERT or UPDATE when the optimizer extension, which
+//! refuses explicit DEFAULT values in them, does not run.
+void RequireOracleWriteChecks(ClientContext &context);
 //! The finalizer of an AVG computed from an Oracle SUM and COUNT. Registered so
 //! a plan holding it can be deserialized; only the optimizer places it.
 ScalarFunction OracleFinalizeAverageFunction();
