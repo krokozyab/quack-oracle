@@ -2088,6 +2088,21 @@ void TestWriteBindsFollowTheOracleColumnType() {
     // written back keeps every digit it started with.
     CHECK(bind_for(timestamp_column, duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t(1709618828123456789LL)))
                .value == oracle_scanner::EncodeOracleTimestamp(expected_timestamp, false));
+    // Text past 2262, the end of a nanosecond count, is still a date Oracle holds.
+    expected_timestamp.year = 9999;
+    expected_timestamp.month = 12;
+    expected_timestamp.day = 31;
+    CHECK(bind_for(timestamp_column, duckdb::Value("9999-12-31 06:07:08.123456789")).value ==
+          oracle_scanner::EncodeOracleTimestamp(expected_timestamp, false));
+    for (const auto *text : {"infinity", "-infinity"}) {
+        bool infinity_refused = false;
+        try {
+            (void)bind_for(timestamp_column, duckdb::Value(text));
+        } catch (const std::exception &) {
+            infinity_refused = true;
+        }
+        CHECK(infinity_refused);
+    }
     for (const auto infinite : {duckdb::timestamp_ns_t(duckdb::timestamp_t::infinity().value),
                                 duckdb::timestamp_ns_t(duckdb::timestamp_t::ninfinity().value)}) {
         bool infinity_refused = false;

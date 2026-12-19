@@ -331,26 +331,16 @@ oracle_scanner::OracleDateTime DateTimeFromValue(const Value &value, const Oracl
     int64_t extra_nanoseconds = 0;
     if (value.type().id() == LogicalTypeId::VARCHAR) {
         const auto text = value.GetValue<std::string>();
-        timestamp_ns_t parsed;
+        // Microseconds plus the nanoseconds below them, rather than one
+        // nanosecond count, which ends in 2262 where Oracle's years run to 9999.
         // Strict, so text carrying an offset or a zone is refused rather than
         // written as its wall time with the zone dropped.
-        if (Timestamp::TryConvertTimestamp(text.c_str(), text.size(), parsed, false, true) !=
+        int32_t nanoseconds = 0;
+        if (Timestamp::TryConvertTimestamp(text.c_str(), text.size(), timestamp, false, &nanoseconds, true) !=
             TimestampCastResult::SUCCESS) {
             RefuseValue(column, "'" + text + "' is not an ISO date or timestamp without a time zone");
         }
-        if (!timestamp_t(parsed.value).IsFinite()) {
-            RefuseValue(column, "Oracle has no infinite date");
-        }
-        auto microseconds = parsed.value / 1000;
-        auto remainder = parsed.value % 1000;
-        if (remainder < 0) {
-            // Truncating division rounds toward zero, which for a pre-1970
-            // value would put the remainder on the wrong side of the second.
-            remainder += 1000;
-            microseconds -= 1;
-        }
-        timestamp = timestamp_t(microseconds);
-        extra_nanoseconds = remainder;
+        extra_nanoseconds = nanoseconds;
     } else if (value.type().id() == LogicalTypeId::TIMESTAMP_TZ) {
         timestamp = timestamp_t(value.GetValue<timestamp_tz_t>().value);
     } else if (value.type().id() == LogicalTypeId::DATE) {
