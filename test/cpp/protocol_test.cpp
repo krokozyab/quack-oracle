@@ -2870,6 +2870,8 @@ static void TestValueCodecs() {
     ExpectError(ProtocolErrorKind::MALFORMED, [] { EncodeOracleNumber("1.2.3"); });
     ExpectError(ProtocolErrorKind::LIMIT_EXCEEDED, [] { EncodeOracleNumber("1e1000"); });
     ExpectError(ProtocolErrorKind::MALFORMED, [] { DecodeOracleNumber({193, 1}); });
+    // A leading zero base-100 digit is not a form Oracle writes (it printed as "005").
+    ExpectError(ProtocolErrorKind::MALFORMED, [] { DecodeOracleNumber({194, 1, 6}); });
 }
 
 class TestCursor : public OracleCursor {

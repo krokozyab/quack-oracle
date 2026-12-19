@@ -445,6 +445,10 @@ std::string DecodeOracleNumberView(OracleByteView wire) {
         }
         groups.push_back(static_cast<uint8_t>(value));
     }
+    if (groups[0] == 0) {
+        // Oracle writes no leading zero digit; one would print as "005".
+        throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle NUMBER has a leading zero base-100 digit");
+    }
 
     std::string digits = std::to_string(groups[0]);
     for (size_t index = 1; index < groups.size(); index++) {

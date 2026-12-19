@@ -102,6 +102,11 @@ void ValidateBind(const OracleBind &bind) {
     if (bind.oracle_type == ORACLE_WIRE_TYPE_CURSOR && bind.direction == BindDirection::BIND_IN) {
         throw ProtocolError(ProtocolErrorKind::MALFORMED, "TTC cursor bind must be OUT or IN OUT");
     }
+    // A value longer than the buffer it declares would describe one size and send another.
+    if (bind.value && bind.maximum_bytes != 0 && !IsVectorBind(bind) && !IsLocatorBind(bind) &&
+        bind.value->size() > bind.maximum_bytes) {
+        throw ProtocolError(ProtocolErrorKind::MALFORMED, "TTC bind value exceeds its declared buffer size");
+    }
     (void)BindBufferSize(bind);
 }
 
