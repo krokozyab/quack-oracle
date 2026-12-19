@@ -918,6 +918,26 @@ std::string ErrorOf(const std::string &sql, const std::shared_ptr<FakeScript> &s
     return result->GetError();
 }
 
+// Defects from the 2026-12 review that need no more than a scripted describe.
+void TestReviewedResultShapes() {
+    auto script = std::make_shared<FakeScript>();
+    // A, A_3, A: the third A's first suffix is taken, and naming it used to loop forever.
+    script->columns = {Column("A", 1), Column("A_3", 1), Column("A", 1)};
+    script->rows = {{Text("x"), Text("y"), Text("z")}};
+    auto factory = InstallFake(script);
+    TestDatabase database;
+    auto named = database.Query("SELECT * FROM oracle_query('ora', 'SELECT * FROM t')");
+    CHECK(!named->HasError() && named->GetNames().size() == 3 && named->GetNames()[2] == "A_4");
+    // A fraction in a NUMBER(6) column is refused, not truncated to 12.
+    script->columns = {Column("ID", 2, 6, 0)};
+    script->rows = {{Number("12.75")}};
+    CHECK(database.Query("SELECT * FROM oracle_query('ora', 'SELECT ID FROM t')")->HasError());
+    script->rows = {{Number("12")}};
+    auto whole = database.Query("SELECT * FROM oracle_query('ora', 'SELECT ID FROM t')");
+    CHECK(!whole->HasError() && whole->GetValue(0, 0) == duckdb::Value::BIGINT(12));
+    std::cout << "reviewed result shapes: name collisions end, fractional BIGINT refused" << std::endl;
+}
+
 // Oracle describe metadata drives the DuckDB column types, and the wire values
 // are converted by the same codecs the native session feeds. This is the whole
 // oracle_query path with the transport removed.
@@ -1738,6 +1758,18 @@ void TestFilterPushdownTranslatesOnlyTheProvenSubset() {
                                      duckdb::ExpressionType::COMPARE_EQUAL,
                                      duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t(1709618828123456789LL)))) ==
                "\"WHEN_TS\" = TO_TIMESTAMP('2024-03-05 06:07:08.123456789', 'YYYY-MM-DD HH24:MI:SS.FF9')");
+        // Infinity checked in nanoseconds: divided down first, it named the year 2262.
+        for (const auto infinite : {duckdb::timestamp_ns_t(duckdb::timestamp_t::infinity().value),
+                                    duckdb::timestamp_ns_t(duckdb::timestamp_t::ninfinity().value)}) {
+            bool infinity_refused = false;
+            try {
+                translate_time(1, duckdb::make_uniq<duckdb::LegacyConstantFilter>(duckdb::ExpressionType::COMPARE_EQUAL,
+                                                                                   duckdb::Value::TIMESTAMPNS(infinite)));
+            } catch (const std::exception &) {
+                infinity_refused = true;
+            }
+            CHECK(infinity_refused);
+        }
         // An Oracle DATE holds whole seconds, so no value in the column can
         // equal a sub-second constant and no boundary sits where it says.
         bool sub_second_refused = false;
@@ -1999,6 +2031,16 @@ void TestWriteBindsFollowTheOracleColumnType() {
     // written back keeps every digit it started with.
     CHECK(bind_for(timestamp_column, duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t(1709618828123456789LL)))
                .value == oracle_scanner::EncodeOracleTimestamp(expected_timestamp, false));
+    for (const auto infinite : {duckdb::timestamp_ns_t(duckdb::timestamp_t::infinity().value),
+                                duckdb::timestamp_ns_t(duckdb::timestamp_t::ninfinity().value)}) {
+        bool infinity_refused = false;
+        try {
+            (void)bind_for(timestamp_column, duckdb::Value::TIMESTAMPNS(infinite));
+        } catch (const std::exception &) {
+            infinity_refused = true;
+        }
+        CHECK(infinity_refused);
+    }
 
     // A column this client cannot read is one it cannot reason about writing.
     auto national = Column("N_LABEL", 1);
@@ -3406,6 +3448,9 @@ void TestMultipleOracleSchemasShareTransactionsAndIsolateMetadata() {
     database.Run("PREPARE main_read AS SELECT * FROM o.main.RV_T;");
     database.Run("ALTER TABLE o.APP.RV_T ADD COLUMN X INTEGER DEFAULT 7;");
     CHECK(database.Query("EXECUTE main_read;")->ColumnCount()==3);
+    // A generated column is refused before any DDL, not dropped from it.
+    CHECK(database.Query("CREATE TABLE o.HR.RV_GEN(A INTEGER, B INTEGER GENERATED ALWAYS AS (A + 1));")->HasError());
+    CHECK(!models["HR"].count("RV_GEN"));
     database.Run("BEGIN;");
     database.Run("CREATE TABLE o.HR.RV_NEW(ID INTEGER);");
     database.Run("CREATE TABLE o.SALES.RV_NEW(ID INTEGER);");
@@ -7892,6 +7937,7 @@ void TestCompositeTransactionDml() {
 }
 
 int main() {
+    TestReviewedResultShapes();
     TestTypedTransactionQuery();
     TestCompositeTransactionDml();
     TestReadOnlyHiddenCatalogGuardsWrites();

@@ -722,6 +722,7 @@ std::string FindTnsAliasDescriptor(const std::string &tnsnames, const std::strin
                 }
                 const auto descriptor_begin = cursor;
                 size_t depth = 0;
+                bool closed = false;
                 for (; cursor < tnsnames.size(); cursor++) {
                     const auto byte = static_cast<unsigned char>(tnsnames[cursor]);
                     if (byte < 0x20 && !std::isspace(byte)) {
@@ -739,10 +740,11 @@ std::string FindTnsAliasDescriptor(const std::string &tnsnames, const std::strin
                         result = tnsnames.substr(descriptor_begin, cursor - descriptor_begin + 1);
                         const auto descriptor_line_end = tnsnames.find_first_of("\r\n", cursor + 1);
                         position = descriptor_line_end == std::string::npos ? tnsnames.size() : descriptor_line_end + 1;
+                        closed = true;
                         break;
                     }
                 }
-                if (!result.empty()) {
+                if (closed) {
                     continue;
                 }
                 throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle TNS alias descriptor is unterminated");

@@ -15,6 +15,7 @@
 #include "oracle_scanner/oson.hpp"
 #include "oracle_scanner/ttc_lob.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <cmath>
 #include <iomanip>
@@ -462,6 +463,18 @@ Value VectorValueFor(const OracleColumn &column, oracle_scanner::OracleByteView 
                                              : Value::LIST(element_type, std::move(elements));
 }
 
+// The whole number a NUMBER mapped to BIGINT holds; a fraction or an overflow
+// means the dictionary and the value disagree, and is refused, not truncated.
+static int64_t WholeNumber(const std::string &text) {
+    int64_t value = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc() || parsed.ptr != end) {
+        throw InvalidInputException("Oracle NUMBER value exceeds its declared BIGINT mapping");
+    }
+    return value;
+}
+
 Value ValueFor(const OracleColumn &column, const std::optional<oracle_scanner::OracleByteView> &wire) {
     if (!wire) {
         return Value();
@@ -470,11 +483,7 @@ Value ValueFor(const OracleColumn &column, const std::optional<oracle_scanner::O
     case 2: {
         const auto mapping = MapNumber(column);
         if (mapping.kind == NumberMapping::BIGINT) {
-            try {
-                return Value::BIGINT(std::stoll(oracle_scanner::DecodeOracleNumber(*wire)));
-            } catch (const std::exception &) {
-                throw InvalidInputException("Oracle NUMBER value exceeds its declared BIGINT mapping");
-            }
+            return Value::BIGINT(WholeNumber(oracle_scanner::DecodeOracleNumber(*wire)));
         }
         const auto number = oracle_scanner::DecodeOracleNumber(*wire);
         if (mapping.kind == NumberMapping::DECIMAL) {
@@ -804,13 +813,7 @@ void WriteOracleValue(Vector &vector, idx_t row, const OracleColumn &column,
                 FlatVector::GetDataMutable<int64_t>(vector)[row] = *integer;
                 return;
             }
-            int64_t value = 0;
-            try {
-                value = std::stoll(oracle_scanner::DecodeOracleNumber(*wire));
-            } catch (const std::exception &) {
-                through_value();
-                return;
-            }
+            const auto value = WholeNumber(oracle_scanner::DecodeOracleNumber(*wire));
             FlatVector::SetNull(vector, row, false);
             FlatVector::GetDataMutable<int64_t>(vector)[row] = value;
             return;
@@ -1032,10 +1035,12 @@ std::string OutputName(const OracleColumn &column, idx_t index, std::unordered_s
         return result;
     }
     const auto base = result;
-    do {
-        result = base + "_" + std::to_string(index + 1);
-    } while (!used.insert(result).second);
-    return result;
+    for (auto suffix = index + 1;; suffix++) {
+        result = base + "_" + std::to_string(suffix);
+        if (used.insert(result).second) {
+            return result;
+        }
+    }
 }
 
 } // namespace duckdb

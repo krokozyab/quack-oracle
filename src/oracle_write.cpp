@@ -338,6 +338,9 @@ oracle_scanner::OracleDateTime DateTimeFromValue(const Value &value, const Oracl
             TimestampCastResult::SUCCESS) {
             RefuseValue(column, "'" + text + "' is not an ISO date or timestamp without a time zone");
         }
+        if (!timestamp_t(parsed.value).IsFinite()) {
+            RefuseValue(column, "Oracle has no infinite date");
+        }
         auto microseconds = parsed.value / 1000;
         auto remainder = parsed.value % 1000;
         if (remainder < 0) {
@@ -358,6 +361,10 @@ oracle_scanner::OracleDateTime DateTimeFromValue(const Value &value, const Oracl
         // The type an Oracle TIMESTAMP(7..9) column reads back as, so a row
         // copied out and written back keeps every digit it started with.
         const auto nanoseconds = value.GetValue<timestamp_ns_t>().value;
+        // Checked before the unit change: infinity divided by 1000 is a real year.
+        if (!timestamp_t(nanoseconds).IsFinite()) {
+            RefuseValue(column, "Oracle has no infinite date");
+        }
         auto microseconds = nanoseconds / 1000;
         auto remainder = nanoseconds % 1000;
         if (remainder < 0) {

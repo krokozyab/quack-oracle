@@ -302,6 +302,10 @@ static void TestWalletArchive() {
     CHECK(ParseConnectDescriptor(FindTnsAliasDescriptor(shared_entry, "UNIT_B")).service_name == "s");
     CHECK(ParseConnectDescriptor(FindTnsAliasDescriptor(shared_entry, "unit_d")).service_name == "s2");
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)FindTnsAliasDescriptor(shared_entry, "unit"); });
+    // A second, unterminated definition of a found alias refuses instead of looping.
+    ExpectError(ProtocolErrorKind::MALFORMED, [&] {
+        (void)FindTnsAliasDescriptor("MYDB = (DESCRIPTION=(A=1))\nMYDB = (DESCRIPTION=(A=2)\n", "mydb");
+    });
     WriteWalletArchiveForTest(duplicate_path, {{"ewallet.pem", pem}, {"ewallet.pem", pem}});
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)ReadWalletPemArchive(duplicate_path); });
     WriteWalletArchiveForTest(nested_path, {{"wallet/ewallet.pem", pem}});

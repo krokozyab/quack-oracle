@@ -1596,6 +1596,12 @@ std::string CreateDdl(const CreateTableInfo &info, const std::string &owner) {
         throw NotImplementedException(
             "Oracle CREATE does not support TEMPORARY, OR REPLACE, partitioning or table options");
     }
+    // Physical() skips generated columns, so DdlColumn never sees them.
+    for (const auto &column : info.columns.Logical()) {
+        if (column.Generated()) {
+            throw NotImplementedException("Oracle CREATE does not support generated columns");
+        }
+    }
     std::string list;
     for (const auto &column : info.columns.Physical()) {
         list += (list.empty() ? "" : ", ") + DdlColumn(column);
