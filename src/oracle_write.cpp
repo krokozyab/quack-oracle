@@ -1367,10 +1367,7 @@ public:
         if (!returned_columns.empty()) {
             return SinkReturning(context, chunk, global_state);
         }
-        // PhysicalUpdate and PhysicalDelete both put the row identity last, and
-        // reading it from the chunk keeps this independent of how wide the
-        // projection above happened to be.
-        const auto rowid_index = chunk.ColumnCount() - 1;
+        const auto rowid_index = RowIdIndex(chunk);
         std::vector<std::vector<OracleBind>> rows;
         rows.reserve(chunk.size());
         for (idx_t row_index = 0; row_index < chunk.size(); row_index++) {
@@ -1421,7 +1418,7 @@ protected:
     // a row deleted since the scan read it returns nothing, and the OUT binds
     // would then read as a row of NULLs.
     SinkResultType SinkReturning(ExecutionContext &context, DataChunk &chunk, OracleInsertGlobalState &global_state) const {
-        const auto rowid_index = chunk.ColumnCount() - 1;
+        const auto rowid_index = RowIdIndex(chunk);
         DataChunk row_chunk;
         row_chunk.Initialize(Allocator::DefaultAllocator(), types);
         for (idx_t row_index = 0; row_index < chunk.size(); row_index++) {
@@ -1488,6 +1485,14 @@ protected:
     std::string sql;
     //! The table's columns, in order, when the statement has RETURNING.
     std::vector<OracleColumn> returned_columns;
+public:
+    //! Where the ROWID sits in the incoming chunk; unset means last, where
+    //! PhysicalUpdate also expects it. A DELETE ... USING carries more columns.
+    idx_t rowid_index = DConstants::INVALID_INDEX;
+
+    idx_t RowIdIndex(const DataChunk &chunk) const {
+        return rowid_index == DConstants::INVALID_INDEX ? chunk.ColumnCount() - 1 : rowid_index;
+    }
 };
 
 class OracleDeleteOperator final : public OracleRowIdWriteOperator {
@@ -1781,6 +1786,8 @@ PhysicalOperator &PlanOracleDelete(ClientContext &, PhysicalPlanGenerator &plann
     }
     auto &deletion = planner.Make<OracleDeleteOperator>(op.types, op.estimated_cardinality, std::move(target), sql,
                                                         std::move(returned_columns));
+    // As DuckDB's own PlanDelete: the first expression names the row identity.
+    deletion.Cast<OracleDeleteOperator>().rowid_index = op.expressions[0]->Cast<BoundReferenceExpression>().Index();
     deletion.children.push_back(plan);
     return deletion;
 }

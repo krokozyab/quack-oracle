@@ -5943,6 +5943,13 @@ void TestAttachedWritesAgainstAFakeSession() {
     database.Run("DELETE FROM ora.main.ITEMS;");
     CHECK(script->counted_executes.back() == "DELETE FROM \"ITEMS\" WHERE ROWID = CHARTOROWID(:1)");
     CHECK(script->batch_rows[0].size() == 1);
+    // With USING the ROWID is not the last column: the joined text used to be bound as the ROWID.
+    const std::vector<uint8_t> first_rowid {'A', 'A', 'A', 'R', 'O', 'W', '0'};
+    const std::vector<uint8_t> second_rowid {'A', 'A', 'A', 'R', 'O', 'W', '1'};
+    database.Run("DELETE FROM ora.main.ITEMS USING (VALUES (1, 'abc')) v(i, s) WHERE ID = v.i;");
+    CHECK(script->batch_rows.size() == 1 && script->batch_rows[0][0].value == first_rowid);
+    database.Run("UPDATE ora.main.ITEMS SET LABEL = v.s FROM (VALUES (2, 'zz')) v(i, s) WHERE ID = v.i;");
+    CHECK(script->batch_rows.size() == 1 && script->batch_rows[0][1].value == second_rowid);
 
     // DDL through the catalog is refused with the way to run it, and leaves the
     // database usable: ALTER used to reach DuckDB's base entry, whose internal
@@ -6041,6 +6048,12 @@ void TestAttachedWritesAgainstAFakeSession() {
     CHECK(!deleted_rowids->HasError() && deleted_rowids->RowCount()==2);
     CHECK(deleted_rowids->GetValue(0,0).ToString()=="AAAROW0");
     CHECK(deleted_rowids->GetValue(0,1).ToString()=="AAAROW1");
+    // RETURNING over DELETE ... USING addresses the joined row, not the joined text.
+    auto deleted_using = database.Query("DELETE FROM ora.main.ITEMS USING (VALUES (2, 'abc')) v(i, s) WHERE ID = v.i "
+                                        "RETURNING ID;");
+    CHECK(!deleted_using->HasError() && deleted_using->RowCount() == 1);
+    CHECK(!script->returning_binds.empty() && !script->returning_binds.back().empty() &&
+          script->returning_binds.back()[0].value == std::vector<uint8_t>({'A', 'A', 'A', 'R', 'O', 'W', '1'}));
     // A row that is gone by the time its statement runs is not reported.
     script->returning_values["rc"] = Number("0");
     auto gone = database.Query("DELETE FROM ora.main.ITEMS RETURNING ID;");
