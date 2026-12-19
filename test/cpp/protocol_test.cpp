@@ -737,6 +737,34 @@ static void TestStatementChannelJoinsFragmentedResponse() {
     CHECK(decoded.completed && decoded.exhausted);
     CHECK(decoded.rows.size() == 1 && decoded.rows[0][0].has_value());
     CHECK(DecodeOracleNumber(*decoded.rows[0][0]) == "7");
+
+    // The same response split at every byte, not only where a value ends.
+    for (size_t at = 1; at < bytes.size(); at++) {
+        std::vector<uint8_t> split_inbound;
+        for (const auto &part : {std::vector<uint8_t>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(at)),
+                                 std::vector<uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.end())}) {
+            for (const auto &packet : EncodeTnsDataPackets(part, true, 512, 0)) {
+                split_inbound.insert(split_inbound.end(), packet.begin(), packet.end());
+            }
+        }
+        FragmentedStream split_stream(split_inbound, 7);
+        TnsPacketStream split_packets(split_stream, true, 512);
+        TtcChannel split_channel(split_packets, 512, 1U << 20U);
+        OracleStatementRegistry split_statements;
+        TtcStatementChannel split_statement_channel(split_channel, split_statements);
+        const auto split_handle = split_statements.Open(OracleSqlKind::QUERY);
+        split_statements.BindRemoteCursor(split_handle, 42);
+        split_statements.MarkExecuted(split_handle, true);
+        split_statements.BeginFetch(split_handle);
+        try {
+            const auto again = split_statement_channel.ReceiveDecodedFetchResponse(split_handle, {column});
+            CHECK(again.completed && again.exhausted && again.rows.size() == 1 &&
+                  DecodeOracleNumber(*again.rows[0][0]) == "7");
+        } catch (const std::exception &error) {
+            std::cerr << "fetch response split at " << at << " of " << bytes.size() << ": " << error.what() << "\n";
+            CHECK(false);
+        }
+    }
 }
 
 static void TestSinkValueFailureDoesNotRequestAnotherFragment() {
@@ -828,6 +856,15 @@ static void TestStatementChannelJoinsFragmentedExecuteResponse() {
     statement_channel.ExecuteNoBinds(handle, request);
 
     const auto decoded = statement_channel.ReceiveDecodedExecuteResponse(handle);
+    // A session-state report ahead of the describe, as 23ai sends behind a request
+    // that carried end-to-end attributes, is skipped as the other decoders skip it.
+    {
+        std::vector<uint8_t> reported {0x17, 0x01}; // query cache invalidation, no payload
+        reported.insert(reported.end(), response.Data().begin(), response.Data().end());
+        const auto with_report = DecodeTtcExecuteResponse(reported, 12, 12, 1);
+        CHECK(with_report.columns.size() == 1 && with_report.rows.size() == 1 &&
+              with_report.bytes_consumed == decoded.bytes_consumed + 2);
+    }
     CHECK(decoded.columns.size() == 1 && decoded.rows.size() == 1 && decoded.completion &&
           decoded.completion->cursor_id == 42 && DecodeOracleNumber(*decoded.rows[0][0]) == "7");
     for (const bool fresh_describe : {false, true}) {
