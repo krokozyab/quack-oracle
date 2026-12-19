@@ -3915,6 +3915,10 @@ void TestVectorSearchArguments() {
     CHECK(!quoted->HasError());
     CHECK(script->queries.back().find("FROM \"SALES\".\"MixedCase\" t") != std::string::npos);
     CHECK(script->queries.back().find("t.\"E\"\"MB\"") != std::string::npos);
+    // A quoted owner keeps its case and splits from the table; it was read as one name.
+    CHECK(!database.Query("SELECT * FROM oracle_vector_search('ora', '\"Hr\".docs', 'emb', [1.0]::FLOAT[1])")->HasError());
+    CHECK(script->queries.back().find("FROM \"Hr\".\"DOCS\" t") != std::string::npos);
+    CHECK(error_of("'a.b.c', 'E', [1.0]").find("TABLE or OWNER.TABLE") != std::string::npos);
     std::cout << "oracle_vector_search refuses what it cannot put in a statement safely" << std::endl;
 }
 

@@ -798,12 +798,20 @@ VectorSearchTarget VectorSearchTable(const Value &value) {
     if (text.empty()) {
         throw BinderException("oracle_vector_search table cannot be empty");
     }
-    const auto dot = text.find('.');
-    if (dot != std::string::npos && text.front() != '"') {
-        return {StringUtil::Upper(text.substr(0, dot)),
-                VectorSearchIdentifier(Value(text.substr(dot + 1)), "table")};
+    // Quotes per part, as Oracle reads a name: "Hr".DOCS is owner Hr, table DOCS.
+    std::vector<std::string> parts;
+    try {
+        parts = oracle_scanner::SplitOracleCallableName(text);
+    } catch (const std::exception &) {
+        throw BinderException("oracle_vector_search table must be TABLE or OWNER.TABLE, not '%s'", text);
     }
-    return {std::string(), VectorSearchIdentifier(value, "table")};
+    if (parts.size() == 1) {
+        return {std::string(), parts[0]};
+    }
+    if (parts.size() == 2) {
+        return {parts[0], parts[1]};
+    }
+    throw BinderException("oracle_vector_search table must be TABLE or OWNER.TABLE, not '%s'", text);
 }
 
 std::string SqlLiteral(const std::string &text) {
