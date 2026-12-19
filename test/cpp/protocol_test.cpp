@@ -4712,7 +4712,8 @@ static void TestIoDeadlineExpiryIsCounted() {
 }
 
 static void TestWideContinuationAmbiguousCount() {
-    constexpr size_t columns = 300;
+    // Static, so the lambda below reads it without a capture: MSVC requires one for a local constexpr.
+    static constexpr size_t columns = 300;
     const auto prefix = [](std::vector<uint8_t> head, size_t set_bits) {
         std::vector<uint8_t> bytes = std::move(head);
         std::vector<uint8_t> bitmap((columns + 7) / 8, 0);
