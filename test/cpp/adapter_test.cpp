@@ -245,6 +245,9 @@ struct FakeScript {
     bool honor_fetch_size = false;
     std::atomic<size_t> fetches {0};
     size_t blocked_statements = 0;
+    // With block_fetch_until_cancel: the cancelled fetch answers with its rows
+    // anyway, as when the response was already on its way.
+    bool cancelled_fetch_succeeds = false;
     // Cancelling the session ends its blocked statement with ORA-01013, the way
     // a server answers a break; false makes a server that never answers, so
     // only the deadline ends the statement.
@@ -515,6 +518,9 @@ private:
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < limit && !cancelled.exchange(false)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (script->cancelled_fetch_succeeds) {
+            return;
         }
         throw oracle_scanner::ProtocolError(oracle_scanner::ProtocolErrorKind::INVALID_STATE,
                                             "ORA-01013: user requested cancel of current operation", 1013);
@@ -7812,6 +7818,17 @@ void TestSerialScanFetchesAhead() {
     CHECK(script->cancel_requests == cancels + 1);
     script->block_fetch_until_cancel.clear();
     CHECK(!database.Query("SELECT count(*) FROM " + scan)->HasError());
+    // A LIMIT met while the next fetch is out cancels it. Even when that fetch
+    // then answers normally, the session is not pooled with a cancel pending.
+    script->block_fetch_until_cancel = "SELECT id";
+    script->block_fetch_from = 2;
+    script->cancelled_fetch_succeeds = true;
+    CHECK(!database.Query("SELECT ID FROM " + scan + " LIMIT 3")->HasError());
+    script->block_fetch_until_cancel.clear();
+    script->cancelled_fetch_succeeds = false;
+    const auto opened_after_cancel = script->sessions_opened;
+    CHECK(!database.Query("SELECT ID FROM " + scan + " LIMIT 3")->HasError());
+    CHECK(script->sessions_opened == opened_after_cancel + 1);
     std::cout << "a serial scan fetches ahead and still stops on an interrupt" << std::endl;
 }
 

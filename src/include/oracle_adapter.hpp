@@ -387,7 +387,9 @@ struct OracleQueryGlobalState final : GlobalTableFunctionState {
         if (!next_batch.valid()) {
             return;
         }
+        bool cancelled = false;
         if (next_batch.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            cancelled = true;
             try {
                 cursor->Cancel();
             } catch (...) {
@@ -397,6 +399,12 @@ struct OracleQueryGlobalState final : GlobalTableFunctionState {
             // Its rows are not wanted; whether it ended cleanly is.
             static_cast<void>(next_batch.get());
         } catch (...) {
+            session.Poison();
+        }
+        // A cancel can reach the server after the fetch it meant to stop has
+        // already answered, and then waits to break the next call. The session
+        // is not pooled with that pending.
+        if (cancelled) {
             session.Poison();
         }
     }
