@@ -430,8 +430,10 @@ std::vector<OracleCallableSignature> ResolveOracleCallables(OracleSession &sessi
             {"1", 1, BindDirection::BIND_IN, std::vector<uint8_t>(components[0].begin(), components[0].end()), 0}};
         const auto synonym_rows = ReadMetadataRows(
             session,
+            // A synonym over a database link names a remote object; the local
+            // dictionary would answer for a different one of the same name.
             "SELECT table_owner, table_name FROM all_synonyms WHERE synonym_name = :1 AND owner IN (USER, 'PUBLIC') "
-            "AND table_owner IS NOT NULL ORDER BY DECODE(owner, USER, 0, 1)",
+            "AND table_owner IS NOT NULL AND db_link IS NULL ORDER BY DECODE(owner, USER, 0, 1)",
             synonym_binds, 2, reading);
         if (!synonym_rows.empty()) {
             const auto synonym_owner = TextOf(synonym_rows.front()[0]);
@@ -456,6 +458,27 @@ std::vector<OracleCallableSignature> ResolveOracleCallables(OracleSession &sessi
                     "owner = " + owner + " AND package_name = " + package + " AND object_name = " + object;
             }
             rows = ReadMetadataRows(session, CallableArgumentsQuery(retry_predicate), retry_binds, 9, reading);
+        }
+    }
+    if (rows.empty() && components.size() == 2) {
+        // OWNER.SYNONYM: a synonym in a named schema, for a procedure or function.
+        std::vector<OracleBind> owned_binds {
+            {"1", 1, BindDirection::BIND_IN, std::vector<uint8_t>(components[0].begin(), components[0].end()), 0},
+            {"2", 1, BindDirection::BIND_IN, std::vector<uint8_t>(components[1].begin(), components[1].end()), 0}};
+        const auto owned_rows = ReadMetadataRows(
+            session,
+            "SELECT table_owner, table_name FROM all_synonyms WHERE owner = :1 AND synonym_name = :2 "
+            "AND table_owner IS NOT NULL AND db_link IS NULL",
+            owned_binds, 2, reading);
+        if (!owned_rows.empty()) {
+            const auto target_owner = TextOf(owned_rows.front()[0]);
+            const auto target_object = TextOf(owned_rows.front()[1]);
+            std::vector<OracleBind> target_binds {
+                {"1", 1, BindDirection::BIND_IN, std::vector<uint8_t>(target_owner.begin(), target_owner.end()), 0},
+                {"2", 1, BindDirection::BIND_IN, std::vector<uint8_t>(target_object.begin(), target_object.end()), 0}};
+            rows = ReadMetadataRows(session,
+                                    CallableArgumentsQuery("owner = :1 AND package_name IS NULL AND object_name = :2"),
+                                    target_binds, 9, reading);
         }
     }
     if (rows.empty()) {

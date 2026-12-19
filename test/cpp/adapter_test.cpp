@@ -2337,6 +2337,18 @@ void TestCallableSignatureResolution() {
     // The synonym lookup is the second query, and only because the first found
     // nothing.
     CHECK(empty_script->queries.size() == 2);
+    CHECK(empty_script->queries[1].find("db_link IS NULL") != std::string::npos);
+    // OWNER.NAME is also looked up as a synonym owned by OWNER, a local one only.
+    empty_script->queries.clear();
+    bool owned_missing = false;
+    try {
+        duckdb::ResolveOracleCallables(empty_session, "hr.mysyn");
+    } catch (const duckdb::BinderException &) {
+        owned_missing = true;
+    }
+    CHECK(owned_missing && empty_script->queries.size() == 3);
+    CHECK(empty_script->queries[2].find("WHERE owner = :1 AND synonym_name = :2") != std::string::npos &&
+          empty_script->queries[2].find("db_link IS NULL") != std::string::npos);
 
     std::cout << "callable signatures resolve from the dictionary" << std::endl;
 }
