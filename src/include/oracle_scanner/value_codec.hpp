@@ -38,6 +38,12 @@ inline OracleDateTime DecodeOracleTimestamp(OracleByteView wire) {
 // the decoded fields are UTC. This is the same instant on the wall clock of
 // that offset, which is how Oracle prints it. A value with no offset is
 // returned unchanged.
+//! Oracle's day number (TO_CHAR(d, 'J')) of a date in its calendar: Julian
+//! before 1582-10-15, Gregorian from then on. Fields are not validated.
+int64_t OracleDayNumber(int32_t year, int32_t month, int32_t day);
+//! The date in Oracle's calendar of a day number of at least 1.
+void OracleDateFromDayNumber(int64_t day_number, int32_t &year, int32_t &month, int32_t &day);
+
 OracleDateTime OracleZonedWallClock(const OracleDateTime &utc);
 
 // A TIMESTAMP WITH LOCAL TIME ZONE is fetched as Oracle stores it: the wall time

@@ -2808,6 +2808,23 @@ static void TestValueCodecs() {
     CHECK(utc_of({2027, 1, 1, 2, 0, 0, 0, 0, false}, 180) == "2026-12-31 23:0:0.0");
     CHECK(utc_of({2026, 12, 31, 20, 30, 0, 0, 0, false}, -330) == "2027-1-1 2:0:0.0");
     CHECK(utc_of({2026, 6, 1, 8, 0, 0, 0, 0, false}, 0) == "2026-6-1 8:0:0.0");
+    // In Oracle's calendar: 1500 is a Julian leap year, and 1582-10-05..14 do not exist.
+    CHECK(utc_of({1500, 2, 29, 12, 0, 0, 0, 0, false}, 0) == "1500-2-29 12:0:0.0");
+    CHECK(utc_of({1500, 3, 1, 1, 0, 0, 0, 0, false}, 120) == "1500-2-29 23:0:0.0");
+    CHECK(utc_of({1582, 10, 15, 0, 30, 0, 0, 0, false}, 60) == "1582-10-4 23:30:0.0");
+    CHECK(utc_of({1582, 10, 4, 23, 30, 0, 0, 0, false}, -60) == "1582-10-15 0:30:0.0");
+    CHECK(utc_of({-1, 1, 1, 0, 30, 0, 0, 0, false}, 60) == "-2-12-31 23:30:0.0");
+    for (const auto &[year, month, day] : std::vector<std::tuple<int32_t, int32_t, int32_t>>{
+             {-4712, 1, 1}, {-4712, 3, 1}, {-1, 12, 31}, {1, 1, 1}, {1500, 2, 29}, {1582, 10, 4}, {1582, 10, 15},
+             {2000, 2, 29}, {9999, 12, 31}}) {
+        int32_t y = 0;
+        int32_t m = 0;
+        int32_t d = 0;
+        OracleDateFromDayNumber(OracleDayNumber(year, month, day), y, m, d);
+        CHECK(y == year && m == month && d == day);
+    }
+    CHECK(OracleDayNumber(1582, 10, 15) == OracleDayNumber(1582, 10, 4) + 1);
+    CHECK(OracleDayNumber(1970, 1, 1) == 2440588 && OracleDayNumber(-4712, 1, 1) == 1);
     CHECK(ParseOracleZoneOffset("+03:00") == std::optional<int16_t>(180));
     CHECK(ParseOracleZoneOffset("-05:30") == std::optional<int16_t>(-330));
     CHECK(ParseOracleZoneOffset("+00:00") == std::optional<int16_t>(0));

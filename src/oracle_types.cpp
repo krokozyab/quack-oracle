@@ -287,13 +287,7 @@ bool OracleCalendarToDate(int32_t year, int32_t month, int32_t day, date_t &resu
     if (year == 0 || year < -4712 || month < 1 || month > 12 || day < 1 || day > 31) {
         return false;
     }
-    const int64_t a = (14 - month) / 12;
-    const int64_t y = int64_t(year) + 4800 - a;
-    const int64_t m = month + 12 * a - 3;
-    auto jdn = day + (153 * m + 2) / 5 + 365 * y + y / 4 - 32083;
-    if (year == -4712 && month <= 2) {
-        jdn++;
-    }
+    const auto jdn = oracle_scanner::OracleDayNumber(year, month, day);
     if (jdn >= GREGORIAN_START_JDN) {
         return false; // 1582-10-05..14: the days the calendar change skipped
     }
@@ -314,18 +308,9 @@ void DateToOracleCalendar(date_t date, int32_t &year, int32_t &month, int32_t &d
         day = 1;
         return;
     }
-    if (jdn <= 59) {
-        jdn--; // 4712 BC Jan 1 .. Feb 28, a year without Feb 29
-    }
-    const int64_t c = jdn + 32082;
-    const int64_t d = (4 * c + 3) / 1461;
-    const int64_t e = c - 1461 * d / 4;
-    const int64_t m = (5 * e + 2) / 153;
-    day = static_cast<int32_t>(e - (153 * m + 2) / 5 + 1);
-    month = static_cast<int32_t>(m + 3 - 12 * (m / 10));
     // The astronomical year is Oracle's; year 0, which Oracle has no date in,
     // is left 0 for its encoder to refuse.
-    year = static_cast<int32_t>(d - 4800 + m / 10);
+    oracle_scanner::OracleDateFromDayNumber(jdn, year, month, day);
 }
 
 // One Oracle date or timestamp as the DuckDB value its column maps to. The
