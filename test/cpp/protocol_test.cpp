@@ -2934,6 +2934,8 @@ static void TestProcedureCallBuilder() {
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { BuildOracleCallBlock(function_request); });
     ExpectError(ProtocolErrorKind::MALFORMED, [] { ParseOracleCallableName("app.proc; DELETE FROM x"); });
     ExpectError(ProtocolErrorKind::MALFORMED, [] { ParseOracleCallableName("\"unterminated"); });
+    ExpectError(ProtocolErrorKind::MALFORMED, [] { ParseOracleCallableName("app.proc."); });
+    ExpectError(ProtocolErrorKind::MALFORMED, [] { (void)SplitOracleCallableName("app."); });
     ExpectError(ProtocolErrorKind::MALFORMED, [&] {
         BuildOracleProcedureCallBlock("app.proc", {{"p", 0, BindDirection::BIND_IN, std::nullopt},
                                                      {"P", 0, BindDirection::BIND_IN, std::nullopt}});

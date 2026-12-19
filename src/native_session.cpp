@@ -719,7 +719,8 @@ uint64_t NativeOracleSession::ExecuteWithRowCount(const std::string &sql, const 
             count_name += "_";
         }
         ordered_binds.push_back({count_name, 2, BindDirection::BIND_OUT, std::nullopt, 22});
-        const auto block = "BEGIN " + sql + "; :" + count_name + " := SQL%ROWCOUNT; END;";
+        // The newline ends a trailing -- comment in sql, which would otherwise swallow the rest.
+        const auto block = "BEGIN " + sql + "\n; :" + count_name + " := SQL%ROWCOUNT; END;";
 
         const auto handle = statements.Open(OracleSqlKind::PLSQL);
         TtcExecuteBindsRequest execute;
@@ -854,7 +855,7 @@ std::vector<OracleBind> NativeOracleSession::ExecuteReturning(const std::string 
         // PL/SQL block is what puts it on the out-bind wire path, which is the one
         // that carries values back.
         auto ordered_binds = OrderOracleStatementBinds(sql, binds, OracleBindUse::CALL);
-        const auto block = "BEGIN " + sql + "; END;";
+        const auto block = "BEGIN " + sql + "\n; END;";
 
         const auto handle = statements.Open(OracleSqlKind::PLSQL);
         TtcExecuteBindsRequest execute;
