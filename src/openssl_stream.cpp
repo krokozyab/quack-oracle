@@ -85,9 +85,16 @@ public:
                 sigset_t just_sigpipe;
                 sigemptyset(&just_sigpipe);
                 sigaddset(&just_sigpipe, SIGPIPE);
+#if defined(__linux__)
+                // Zero timeout: a process-wide SIGPIPE another thread takes
+                // first would otherwise leave sigwait blocked here.
+                const timespec zero {0, 0};
+                sigtimedwait(&just_sigpipe, nullptr, &zero);
+#else
+                // shortcut: macOS has no sigtimedwait; another thread taking a process-wide SIGPIPE first could block here.
                 int delivered = 0;
-                // It is pending and blocked, so this takes it without waiting.
                 sigwait(&just_sigpipe, &delivered);
+#endif
             }
         }
         pthread_sigmask(SIG_SETMASK, &previous, nullptr);
