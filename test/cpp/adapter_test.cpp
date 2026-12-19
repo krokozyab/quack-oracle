@@ -5441,6 +5441,9 @@ void TestCallableArgumentsOfTheNewTypes() {
     // A plain TIMESTAMP is wall time: an offset or zone in the text is refused,
     // not dropped from it.
     CHECK(encode("timestamp", "2024-03-01 10:00:00").value);
+    // Every digit of the fraction reaches Oracle, not just the first six.
+    CHECK(oracle_scanner::DecodeOracleTimestamp(*encode("timestamp", "2024-03-01 10:00:00.123456789").value).nanosecond ==
+          123456789U);
     for (const auto *zoned : {"2024-03-01 10:00:00+05:00", "2024-03-01 10:00:00 America/New_York"}) {
         bool zone_refused = false;
         try {

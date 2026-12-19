@@ -208,7 +208,9 @@ OracleCallableBind EncodeOracleCallableArgument(const std::string &type_name,
         try {
             // Strict: an offset or zone name is refused, not dropped from the wall time.
             timestamp_t timestamp;
-            if (Timestamp::TryConvertTimestamp(text.c_str(), text.size(), timestamp, false, nullptr, true) !=
+            // The digits past the microsecond too: a TIMESTAMP argument holds nanoseconds.
+            int32_t nanoseconds = 0;
+            if (Timestamp::TryConvertTimestamp(text.c_str(), text.size(), timestamp, false, &nanoseconds, true) !=
                     TimestampCastResult::SUCCESS ||
                 !timestamp.IsFinite()) {
                 throw BinderException("infinite TIMESTAMP");
@@ -229,7 +231,7 @@ OracleCallableBind EncodeOracleCallableArgument(const std::string &type_name,
                     oracle_scanner::EncodeOracleTimestamp(
                         {year, static_cast<uint8_t>(month), static_cast<uint8_t>(day), static_cast<uint8_t>(hour),
                          static_cast<uint8_t>(minute), static_cast<uint8_t>(second),
-                         static_cast<uint32_t>(microseconds) * 1000U},
+                         static_cast<uint32_t>(microseconds) * 1000U + static_cast<uint32_t>(nanoseconds)},
                         false)};
         } catch (const std::exception &) {
             throw BinderException("%s TIMESTAMP %s must be a valid timezone-free YYYY-MM-DD HH:MM:SS[.ffffff] value",
