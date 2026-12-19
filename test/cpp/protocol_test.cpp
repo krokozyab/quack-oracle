@@ -10036,6 +10036,15 @@ static void TestVectorBindsMatchPython() {
     OracleVector outside = sparse;
     outside.indices = {1, 5};
     ExpectError(ProtocolErrorKind::MALFORMED, [&] { EncodeOracleVector(outside); });
+    // Oracle has no VECTOR of zero dimensions, written or read.
+    OracleVector empty = dense;
+    empty.dimensions = 0;
+    empty.float32.clear();
+    empty.float64.clear();
+    ExpectError(ProtocolErrorKind::MALFORMED, [&] { EncodeOracleVector(empty); });
+    auto zero_image = EncodeOracleVector(dense);
+    zero_image[5] = zero_image[6] = zero_image[7] = zero_image[8] = 0;
+    ExpectError(ProtocolErrorKind::MALFORMED, [&] { (void)DecodeOracleVector(zero_image); });
 
     // What it writes it reads back.
     for (const auto *original : {&dense, &int8_vector, &sparse, &binary, &f64_two}) {
