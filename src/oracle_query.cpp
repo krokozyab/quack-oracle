@@ -2812,8 +2812,8 @@ std::string OracleSampleClause(optional_ptr<SampleOptions> options, const std::o
 		return std::string();
 	}
 	percent = MaxValue<double>(percent, 0.000001);
-	char text[64];
-	std::snprintf(text, sizeof(text), "%.6f", percent);
+	// DuckDB's formatter, not snprintf, which writes the C locale's decimal point into SQL.
+	const auto text = StringUtil::Format("%.6f", percent);
 	// Sampling by block starts to pay, and its lumpiness to average out, in the
 	// tens of millions of rows.
 	constexpr uint64_t BLOCK_SAMPLING_ROWS = 20000000;

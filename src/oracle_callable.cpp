@@ -258,9 +258,10 @@ OracleCallableBind EncodeOracleCallableArgument(const std::string &type_name,
         }
         const auto text = require_value(upper);
         try {
-            size_t parsed = 0;
-            const auto number = is_float ? static_cast<double>(std::stof(text, &parsed)) : std::stod(text, &parsed);
-            if (parsed != text.size() || !std::isfinite(number)) {
+            // DuckDB's cast reads a '.' whatever the C locale says, and refuses trailing text.
+            const auto number = Value(text).DefaultCastAs(is_float ? LogicalType::FLOAT : LogicalType::DOUBLE, true)
+                                    .GetValue<double>();
+            if (!std::isfinite(number)) {
                 throw BinderException("not a finite number");
             }
             return {oracle_type, maximum_bytes,

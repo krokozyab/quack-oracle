@@ -4,6 +4,7 @@
 #include "oracle_scanner/protocol_error.hpp"
 #include "oracle_scanner/value_codec.hpp"
 
+#include <clocale>
 #include <cmath>
 #include <cinttypes>
 #include <cstdio>
@@ -382,7 +383,16 @@ private:
                 break;
             }
         }
-        return text;
+        // snprintf and strtod agree on the C locale's decimal point; JSON needs a '.'.
+        std::string result = text;
+        const auto *point = std::localeconv()->decimal_point;
+        if (point && point[0] && std::string(point) != ".") {
+            const auto at = result.find(point);
+            if (at != std::string::npos) {
+                result.replace(at, std::strlen(point), ".");
+            }
+        }
+        return result;
     }
 
     // A vector inside a document is its elements as an array, the way the

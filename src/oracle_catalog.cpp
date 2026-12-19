@@ -951,7 +951,7 @@ struct OracleAttachedState {
         }
         const auto point = [](const OracleColumn &column, const std::vector<uint8_t> &raw) -> std::optional<double> {
             if (column.oracle_type == 2) {
-                return std::stod(oracle_scanner::DecodeOracleNumber(raw));
+                return Value(oracle_scanner::DecodeOracleNumber(raw)).DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
             }
             if (column.oracle_type == 12 || column.oracle_type == 180) {
                 const auto value = column.oracle_type == 12 ? oracle_scanner::DecodeOracleDate(raw)

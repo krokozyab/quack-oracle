@@ -476,7 +476,8 @@ Value ValueFor(const OracleColumn &column, const std::optional<oracle_scanner::O
         }
         if (mapping.kind == NumberMapping::DOUBLE) {
             try {
-                return Value::DOUBLE(std::stod(number));
+                // DuckDB's cast, not std::stod, which reads the C locale's decimal point.
+                return Value(number).DefaultCastAs(LogicalType::DOUBLE, true);
             } catch (const std::exception &) {
                 throw InvalidInputException("Oracle NUMBER value does not fit a DOUBLE");
             }
