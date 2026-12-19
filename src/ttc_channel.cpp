@@ -174,6 +174,17 @@ void TtcChannel::Send(const std::vector<uint8_t> &request) {
 std::vector<uint8_t> TtcChannel::Receive() {
     size_t reset_count = 0;
     size_t empty_fragment_count = 0;
+    // Set once a break and its reset have been exchanged: what the server
+    // sends next is a new message, the error ending the interrupted call
+    // (live 23ai, a cancel during a fetch: 24 DATA packets of the response,
+    // INTERRUPT, RESET both ways, then a TTIOER with ORA-01013).
+    bool after_break = false;
+    const auto abandon_partial_response = [&] {
+        // Fragments of the interrupted response are never completed; joined
+        // to the error behind them they read as more row data.
+        assembler.Reset();
+        after_break = true;
+    };
     while (true) {
         const auto packet = packets.Receive();
         if (packet.type == TnsPacketType::CONTROL) {
@@ -204,6 +215,7 @@ std::vector<uint8_t> TtcChannel::Receive() {
                     // INTERRUPT -> server RESET -> client RESET -> TTIOER.
                     std::lock_guard<std::timed_mutex> lock(outbound_mutex);
                     packets.Send({TnsPacketType::MARKER, packet.flags, {0x01, 0x00, 0x02}});
+                    abandon_partial_response();
                 }
                 continue;
             }
@@ -212,6 +224,7 @@ std::vector<uint8_t> TtcChannel::Receive() {
             }
             std::lock_guard<std::timed_mutex> lock(outbound_mutex);
             packets.Send({TnsPacketType::MARKER, packet.flags, {0x01, 0x00, 0x02}});
+            abandon_partial_response();
             continue;
         }
         auto complete = assembler.Push(packet);
@@ -220,6 +233,11 @@ std::vector<uint8_t> TtcChannel::Receive() {
                 throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle sent an empty TTC message");
             }
             first_response_received = true;
+            if (after_break && IsTtcErrorMessage(*complete)) {
+                // Raised here, not returned: a caller joining fragments would
+                // append it to the interrupted response and wait for the rest.
+                ThrowTtcServerError(*complete);
+            }
             return std::move(*complete);
         }
         // A non-final DATA fragment containing only flags cannot complete a
@@ -238,7 +256,11 @@ std::vector<uint8_t> TtcChannel::Receive() {
         // continuation, so its TNS boundary completes this bootstrap message.
         if (packet.type == TnsPacketType::DATA && packet.payload.size() + TNS_PACKET_HEADER_SIZE < negotiated_sdu) {
             first_response_received = true;
-            return assembler.TakeBuffered();
+            auto buffered = assembler.TakeBuffered();
+            if (after_break && IsTtcErrorMessage(buffered)) {
+                ThrowTtcServerError(buffered);
+            }
+            return buffered;
         }
     }
 }

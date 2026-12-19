@@ -779,6 +779,66 @@ static void TestStatementChannelJoinsFragmentedResponse() {
     }
 }
 
+// The shape a live 19c and Free 23ai both answered a cancel with during a fetch
+// (native_cancel_midstream): part of the fetch response, the server's RESET
+// marker, then a TTIOER with ORA-01013. The partial response is abandoned; the
+// error is raised, rather than appended to the half-read row as more of it,
+// which left the fetch waiting until the read timed out.
+static void TestCancelDuringAFetchResponse() {
+    const OracleColumn column {"N", 2, 0, 0, 0, true};
+    ByteWriter partial;
+    partial.WriteByte(6).WriteByte(0).WriteUB2(0).WriteUB4(0).WriteUB4(1);
+    partial.WriteUB2(0).WriteUB4(0).WriteUB4(0);
+    partial.WriteByte(TTC_MESSAGE_ROW_DATA).WriteByte(0x05).WriteByte(0xc1); // a NUMBER cut short
+    ByteWriter error;
+    error.WriteByte(TTC_MESSAGE_ERROR).WriteUB4(0).WriteUB2(0).WriteUB4(0);
+    error.WriteUB2(0).WriteUB2(0).WriteUB2(0).WriteUB4(42).WriteUB4(0);
+    error.WriteByte(0).WriteByte(0).WriteByte(0).WriteByte(0).WriteByte(0).WriteByte(0);
+    error.WriteUB4(0).WriteUB2(0).WriteByte(0).WriteUB4(0).WriteUB2(0);
+    error.WriteUB4(0).WriteByte(0).WriteByte(0).WriteUB2(0).WriteUB4(0).WriteByte(0);
+    error.WriteUB2(0).WriteUB4(0).WriteUB2(0).WriteUB4(1013).WriteUB8(0);
+    const std::string text = "ORA-01013: user requested cancel of current operation\n";
+    error.WriteLengthPrefixed(std::vector<uint8_t>(text.begin(), text.end()));
+
+    // Our cancel answered by the server's RESET, and the server's own BREAK then RESET.
+    for (const bool client_cancelled : {true, false}) {
+        std::vector<uint8_t> inbound;
+        for (const auto &packet : EncodeTnsDataPackets(partial.Data(), true, 512, 0)) {
+            inbound.insert(inbound.end(), packet.begin(), packet.end());
+        }
+        if (!client_cancelled) {
+            const auto server_break = EncodeTnsPacket(TnsPacketType::MARKER, 0x20, {0x01, 0x00, 0x01}, true);
+            inbound.insert(inbound.end(), server_break.begin(), server_break.end());
+        }
+        const auto reset = EncodeTnsPacket(TnsPacketType::MARKER, 0x20, {0x01, 0x00, 0x02}, true);
+        inbound.insert(inbound.end(), reset.begin(), reset.end());
+        for (const auto &packet : EncodeTnsDataPackets(error.Data(), true, 512, 0)) {
+            inbound.insert(inbound.end(), packet.begin(), packet.end());
+        }
+        FragmentedStream stream(inbound, 7);
+        TnsPacketStream packets(stream, true, 512);
+        TtcChannel channel(packets, 512, 1U << 20U, true, false);
+        if (client_cancelled) {
+            channel.Cancel(); // in-band INTERRUPT, as both servers were sent
+        }
+        OracleStatementRegistry statements;
+        TtcStatementChannel statement_channel(channel, statements);
+        const auto handle = statements.Open(OracleSqlKind::QUERY);
+        statements.BindRemoteCursor(handle, 42);
+        statements.MarkExecuted(handle, true);
+        statements.BeginFetch(handle);
+        bool cancelled = false;
+        try {
+            (void)statement_channel.ReceiveDecodedFetchResponse(handle, {column});
+        } catch (const ProtocolError &failure) {
+            cancelled = failure.Kind() == ProtocolErrorKind::INVALID_STATE &&
+                        std::string(failure.what()).find("ORA-01013") != std::string::npos;
+        }
+        CHECK(cancelled);
+        CHECK(!channel.CancellationPending());
+    }
+}
+
 static void TestSinkValueFailureDoesNotRequestAnotherFragment() {
     struct TruncatedValueSink final : OracleRowSink {
         void WriteRow(size_t, const std::vector<std::optional<OracleByteView>> &) override {
@@ -4264,6 +4324,55 @@ static void TestLiveTnsNegotiation() {
         const auto batch = reusable->Fetch(1);
         CHECK(batch.rows.size() == 1 && batch.rows[0].size() == 1 && batch.rows[0][0] &&
                DecodeOracleNumber(*batch.rows[0][0]) == "42");
+        reusable->Close();
+        native->Close();
+    }
+    if (stage && std::string(stage) == "native_cancel_midstream") {
+        // A cancel that lands while a fetch response is still arriving: each
+        // row costs the server a scan of ALL_OBJECTS, and each is 2000 bytes,
+        // so one fetch spreads over many DATA packets and seconds.
+        auto native = NativeOracleSession::Connect(config, RequiredEnvironment("ORA19C_PASSWORD"));
+        auto cursor = native->Query("SELECT (SELECT COUNT(*) FROM all_objects o WHERE o.object_id < g.n + 1000000) c, "
+                                    "RPAD(TO_CHAR(g.n), 2000, 'x') pad "
+                                    "FROM (SELECT LEVEL n FROM dual CONNECT BY LEVEL <= 100000) g",
+                                    {});
+        std::exception_ptr failure;
+        size_t fetched = 0;
+        std::thread reader([&] {
+            try {
+                for (;;) {
+                    const auto batch = cursor->Fetch(500);
+                    fetched += batch.rows.size();
+                    if (batch.exhausted) {
+                        break;
+                    }
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        const auto cancelled_at = std::chrono::steady_clock::now();
+        native->Cancel();
+        reader.join();
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                  cancelled_at);
+        std::string outcome = "no error";
+        if (failure) {
+            try {
+                std::rethrow_exception(failure);
+            } catch (const ProtocolError &error) {
+                outcome = std::string("kind ") + std::to_string(static_cast<int>(error.Kind())) + ": " + error.what();
+            } catch (const std::exception &error) {
+                outcome = error.what();
+            }
+        }
+        std::cout << "midstream cancel: " << fetched << " rows before, ended after " << waited.count()
+                  << " ms with " << outcome << std::endl;
+        CHECK(outcome.find("ORA-01013") != std::string::npos);
+        auto reusable = native->Query("SELECT 42 FROM dual", {});
+        const auto batch = reusable->Fetch(1);
+        CHECK(batch.rows.size() == 1 && batch.rows[0][0] && DecodeOracleNumber(*batch.rows[0][0]) == "42");
         reusable->Close();
         native->Close();
     }
@@ -10155,6 +10264,7 @@ int main() {
     TestLobLocatorsSurviveARowContinuation();
     TestWideContinuationAmbiguousCount();
     TestIoDeadlineExpiryIsCounted();
+    TestCancelDuringAFetchResponse();
     TestLobGetLengthResponse();
     TestLobReadResponseIsUtf16ForAClob();
     TestLobReadResponseIsRawForABlob();
