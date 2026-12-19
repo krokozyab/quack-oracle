@@ -95,7 +95,8 @@ std::string ParseOracleCallableName(const std::string &value) {
         if (offset == value.size()) {
             break;
         }
-        if (value[offset++] != '.' || offset == value.size()) {
+        const auto separator = value[offset++];
+        if (separator != '.' || offset == value.size()) {
             throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle callable name has invalid separator");
         }
     }
@@ -135,7 +136,8 @@ std::vector<std::string> SplitOracleCallableName(const std::string &value) {
         if (offset == value.size()) {
             break;
         }
-        if (value[offset++] != '.' || offset == value.size()) {
+        const auto separator = value[offset++];
+        if (separator != '.' || offset == value.size()) {
             throw ProtocolError(ProtocolErrorKind::MALFORMED, "Oracle callable name has invalid separator");
         }
     }
